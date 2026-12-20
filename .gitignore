@@ -1,0 +1,25 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.idea/
+.vscode/
+
+# 本地数据与测试数据
+data/
+.testdata*/
+.shotsdata/
+*.db
+*.db-wal
+*.db-shm
+backups/
+exports/
+error.log
+
+# 临时截图与打包产物
+shots/
+_probe.png
+build/
+dist/
+release/
+*.spec
