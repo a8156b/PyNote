@@ -296,6 +296,47 @@ class CropDialog(_BaseDialog):
         return left, top, width, height
 
 
+class PrintOptionsDialog(_BaseDialog):
+    def __init__(self, parent: QWidget | None) -> None:
+        super().__init__(parent, "打印预览")
+        hint = QLabel("设置页边距、整页图片缩放比例和打印范围。", self)
+        hint.setObjectName("DialogHint")
+        hint.setWordWrap(True)
+        self.root.addWidget(hint)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(8)
+        self.margin = QSpinBox(self)
+        self.margin.setLocale(QLocale(QLocale.English, QLocale.UnitedStates))
+        self.margin.setRange(0, 40)
+        self.margin.setValue(15)
+        self.margin.setSuffix(" mm")
+        self.margin.setButtonSymbols(QSpinBox.NoButtons)
+        self.scale = QSpinBox(self)
+        self.scale.setLocale(QLocale(QLocale.English, QLocale.UnitedStates))
+        self.scale.setRange(50, 150)
+        self.scale.setValue(100)
+        self.scale.setSuffix(" %")
+        self.scale.setButtonSymbols(QSpinBox.NoButtons)
+        self.scope = QComboBox(self)
+        self.scope.addItem("当前页面", "page")
+        self.scope.addItem("当前分区全部页面", "section")
+        for row, (label, widget) in enumerate(
+            (("页边距", self.margin), ("图片缩放", self.scale), ("范围", self.scope))
+        ):
+            grid.addWidget(QLabel(label, self), row, 0)
+            grid.addWidget(widget, row, 1)
+        self.root.addLayout(grid)
+        self._buttons("预览")
+
+    def value(self) -> dict:
+        return {
+            "margin_mm": int(self.margin.value()),
+            "scale_percent": int(self.scale.value()),
+            "scope": str(self.scope.currentData()),
+        }
+
+
 class TemplateDialog(_BaseDialog):
     """从内置或自定义模板新建页面。"""
 

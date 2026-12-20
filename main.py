@@ -5,7 +5,7 @@ import sys
 import traceback
 from pathlib import Path
 
-from PySide6.QtCore import QLockFile
+from PySide6.QtCore import QLockFile, QTimer
 from PySide6.QtGui import QFont, QIcon
 from PySide6.QtWidgets import QApplication, QMessageBox
 
@@ -58,6 +58,7 @@ def main() -> int:
         store.ensure_seed()
         window = MainWindow(store)
         window.show()
+        QTimer.singleShot(300, window.check_recovery)
         return app.exec()
     finally:
         lock.unlock()

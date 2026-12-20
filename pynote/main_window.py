@@ -38,13 +38,24 @@ from PySide6.QtWidgets import (
 
 from .config import APP_NAME, APP_VERSION, DATA_DIR, DATA_DIR_FALLBACK, DATA_DIR_SOURCE, ICON_PATH
 from .commands import Command, CommandRegistry
-from .dialogs import MovePageDialog, TagDialog, TemplateDialog, ask_text, confirm, show_message
+from .dialogs import (
+    MovePageDialog,
+    PrintOptionsDialog,
+    TagDialog,
+    TemplateDialog,
+    ask_text,
+    confirm,
+    show_message,
+)
 from .editor import NoteEditor
 from .exporter import export_page
 from .icons import Icons
+from .history_dialog import HistoryDialog
+from .maintenance_dialog import MaintenanceDialog
 from .pagelist import PagePane
 from .outline import OutlinePanel
 from .printing import show_print_preview
+from .recovery import RecoveryJournal
 from .renderer import PageRenderer, page_body_html
 from .search_dialog import SearchDialog
 from .settings import AppSettings
@@ -53,7 +64,7 @@ from .store import Store
 from .theme import DARK_THEME, LIGHT_THEME, Theme, ensure_arrow_assets
 from .todo_dashboard import TodoDashboardDialog
 from .trash_dialog import TrashDialog
-from .utils import escape_html, safe_filename, text_to_html, word_count
+from .utils import escape_html, parse_dt, safe_filename, text_to_html, word_count
 
 
 class SearchField(QLineEdit):
@@ -97,6 +108,11 @@ class MainWindow(QMainWindow):
         self._outline_timer.setSingleShot(True)
         self._outline_timer.setInterval(260)
         self._outline_timer.timeout.connect(self._refresh_outline)
+        self.recovery = RecoveryJournal(DATA_DIR / "recovery")
+        self._journal_timer = QTimer(self)
+        self._journal_timer.setSingleShot(True)
+        self._journal_timer.setInterval(250)
+        self._journal_timer.timeout.connect(self._write_recovery_journal)
 
         self.setWindowTitle(APP_NAME)
         self._update_window_icon()
@@ -291,10 +307,14 @@ class MainWindow(QMainWindow):
             ),
             Command("page.split", "在光标处拆分页面", self.split_current_page, enabled_when=has_page),
             Command("page.merge", "与下一页合并", self.merge_next_page, enabled_when=has_page),
+            Command("page.history", "页面历史…", self.open_history, icon="calendar", enabled_when=has_page),
             Command("ink.toggle", "开启 / 关闭绘图层", self.editor.toggle_ink_mode, "Ctrl+Shift+D", "pen", has_page),
             Command("trash.open", "回收站…", self.open_trash, icon="trash"),
             Command("file.import", "导入文件…", self.import_file, icon="import"),
             Command("data.folder", "打开数据文件夹", self.open_data_folder, icon="folder"),
+            Command("data.backup", "备份全部数据…", self.backup_all_data, icon="export"),
+            Command("data.restore", "从备份恢复…", self.restore_all_data, icon="import"),
+            Command("data.maintenance", "数据维护…", self.open_maintenance, icon="settings"),
             Command("app.about", "关于 PyNote", self.show_about, icon="info"),
             Command("app.quit", "退出", self.close),
             Command("editor.link", "插入链接", self.editor.insert_link, "Ctrl+K", "link", has_page),
@@ -439,6 +459,7 @@ class MainWindow(QMainWindow):
         ink, objects = self.editor.canvas_state()
         self.store.update_page(self.active_page_id, title, html, text, ink, objects)
         self.store.sync_page_assets(self.active_page_id)
+        self.recovery.clear(self.active_page_id)
         updated = self.store.get_page(self.active_page_id)
         if updated:
             self.page_pane.update_page(updated)
@@ -455,8 +476,80 @@ class MainWindow(QMainWindow):
         self._dirty = True
         self.editor.set_save_state("正在编辑…")
         self.save_timer.start()
+        if self.editor.current_page is not None:
+            self._journal_timer.start()
         if self.outline_dock.isVisible():
             self._outline_timer.start()
+
+    def _write_recovery_journal(self) -> None:
+        if self.active_page_id is None or self.editor.current_page is None:
+            return
+        title, html, text = self.editor.snapshot()
+        ink, objects = self.editor.canvas_state()
+        try:
+            self.recovery.write(
+                self.active_page_id,
+                {
+                    "title": title,
+                    "html": html,
+                    "text": text,
+                    "ink": ink,
+                    "objects": objects,
+                },
+            )
+        except OSError:
+            pass
+
+    def check_recovery(self) -> None:
+        pending = self.recovery.pending()
+        valid = []
+        for entry in pending:
+            page_id = int(entry.get("page_id", 0))
+            page = self.store.get_page(page_id)
+            if not page or page.get("deleted"):
+                self.recovery.clear(page_id)
+                continue
+            saved_at = entry.get("saved_time")
+            page_updated = parse_dt(page.get("updated_at"))
+            if saved_at is not None and page_updated is not None and saved_at <= page_updated:
+                self.recovery.clear(page_id)
+                continue
+            if (
+                entry.get("title") == page.get("title")
+                and entry.get("html") == page.get("html")
+                and entry.get("text") == page.get("text")
+                and entry.get("ink") == page.get("ink")
+                and entry.get("objects") == page.get("objects")
+            ):
+                self.recovery.clear(page_id)
+                continue
+            valid.append(entry)
+        if not valid:
+            return
+        if QMessageBox.question(
+            self,
+            "恢复未保存的编辑",
+            f"检测到上次异常退出时还有 {len(valid)} 个页面未保存，是否恢复？",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.Yes,
+        ) != QMessageBox.Yes:
+            self.recovery.clear_all()
+            return
+        restored = 0
+        for entry in valid:
+            page_id = int(entry["page_id"])
+            self.store.update_page(
+                page_id,
+                title=str(entry.get("title") or ""),
+                html=str(entry.get("html") or ""),
+                text=str(entry.get("text") or ""),
+                ink=str(entry.get("ink") or "{}"),
+                objects=str(entry.get("objects") or "{}"),
+            )
+            self.recovery.clear(page_id)
+            restored += 1
+        self.refresh(page_id=self.active_page_id)
+        self.statusBar().showMessage(f"已恢复 {restored} 个页面的未保存编辑", 5000)
 
     def _on_title_changed(self, text: str) -> None:
         if self.active_page_id and self.editor.current_page:
@@ -1028,6 +1121,71 @@ class MainWindow(QMainWindow):
     def open_data_folder(self) -> None:
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(DATA_DIR)))
 
+    def backup_all_data(self) -> None:
+        self._flush_save()
+        default = Path.home() / f"PyNote-backup-{datetime.now():%Y%m%d-%H%M}.zip"
+        path, _ = QFileDialog.getSaveFileName(
+            self, "备份全部数据", str(default), "PyNote 备份 (*.zip)"
+        )
+        if not path:
+            return
+        if not path.lower().endswith(".zip"):
+            path += ".zip"
+        try:
+            target = self.store.export_backup(path, APP_VERSION)
+        except OSError as error:
+            show_message(self, "备份失败", f"无法写入备份文件：\n{error}")
+            return
+        size = target.stat().st_size / 1024 / 1024
+        show_message(
+            self,
+            "备份完成",
+            f"已备份全部笔记和资源：\n{target}\n\n大小：{size:.2f} MB",
+        )
+
+    def restore_all_data(self) -> None:
+        self._flush_save()
+        path, _ = QFileDialog.getOpenFileName(
+            self, "从备份恢复", str(Path.home()), "PyNote 备份 (*.zip)"
+        )
+        if not path:
+            return
+        if not confirm(
+            self,
+            "恢复备份",
+            "恢复会用备份内容替换当前全部笔记和资源，确定继续吗？",
+            "恢复前会自动把当前数据库另存到 backups 目录。",
+            "恢复",
+        ):
+            return
+        self.save_timer.stop()
+        self._journal_timer.stop()
+        try:
+            self.store.restore_backup(path)
+        except Exception as error:  # noqa: BLE001
+            show_message(self, "恢复失败", f"无法恢复备份：\n{error}")
+            return
+        self.recovery.clear_all()
+        self.active_notebook_id = None
+        self.active_section_id = None
+        self.active_page_id = None
+        self._last_page_by_section.clear()
+        self._dirty = False
+        self.editor.clear_page()
+        self.refresh()
+        self.statusBar().showMessage("已从备份恢复数据", 5000)
+        show_message(self, "恢复完成", "笔记和资源已从备份恢复。")
+
+    def open_maintenance(self) -> None:
+        self._flush_save()
+        dialog = MaintenanceDialog(self, self.store)
+        dialog.exec()
+        if self.active_page_id is not None:
+            page = self.store.get_page(self.active_page_id)
+            if page:
+                self.page_pane.update_page(page)
+                self._load_page(self.active_page_id, select=False, flush=False)
+
     # ------------------------------------------------------------------ 对话框
     def open_search(self) -> None:
         dialog = SearchDialog(self, self.store, self.icons, self.theme)
@@ -1130,8 +1288,12 @@ class MainWindow(QMainWindow):
             add("page.print")
             add("page.split")
             add("page.merge")
+            add("page.history")
         menu.addSeparator()
         add("data.folder")
+        add("data.backup")
+        add("data.restore")
+        add("data.maintenance")
         add("app.about")
         menu.addSeparator()
         add("app.quit")
@@ -1146,8 +1308,21 @@ class MainWindow(QMainWindow):
             return
         self._flush_save()
         page = self.editor.page_payload()
-        if page is not None:
-            show_print_preview(self, page)
+        if page is None:
+            return
+        options = PrintOptionsDialog(self)
+        if options.exec() != QDialog.Accepted:
+            return
+        values = options.value()
+        pages = [page]
+        if values["scope"] == "section" and self.active_section_id is not None:
+            pages = self.store.list_pages(self.active_section_id)
+        show_print_preview(
+            self,
+            pages,
+            margin_mm=values["margin_mm"],
+            scale_percent=values["scale_percent"],
+        )
 
     def split_current_page(self) -> None:
         if self.active_page_id is None:
@@ -1249,6 +1424,16 @@ class MainWindow(QMainWindow):
         self.refresh(page_id=self.active_page_id)
         self.statusBar().showMessage(f"已合并「{next_title}」", 4000)
 
+    def open_history(self) -> None:
+        if self.active_page_id is None:
+            return
+        self._flush_save()
+        dialog = HistoryDialog(self, self.store, self.active_page_id)
+        dialog.exec()
+        if dialog.result() == QDialog.Accepted:
+            self.refresh(page_id=self.active_page_id)
+            self.statusBar().showMessage("已恢复页面历史版本", 4000)
+
     def show_about(self) -> None:
         QMessageBox.about(
             self,
@@ -1298,6 +1483,7 @@ class MainWindow(QMainWindow):
             self.page_pane.list.setFocus()
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        self._journal_timer.stop()
         self._flush_save()
         self.settings.setValue("geometry", self.saveGeometry())
         self.settings.setValue("splitter", self.splitter.sizes())

@@ -5,8 +5,11 @@
 """
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
+import tempfile
+import zipfile
 from datetime import datetime
 from pathlib import Path
 from typing import Iterable
@@ -17,7 +20,7 @@ from .config import ASSET_DIR, BACKUP_DIR, DB_PATH, SECTION_COLORS, ensure_dirs
 from .migrations import SCHEMA_VERSION, has_fts5, migrate
 from .templates import BUILTIN_TEMPLATES
 from .todo_shapes import parse_todo_line
-from .utils import html_to_text, now_str
+from .utils import html_to_text, now_str, parse_dt
 
 TAG_COLORS = (
     "#7719aa",
@@ -249,6 +252,7 @@ class Store:
         text: str | None = None,
         ink: str | None = None,
         objects: str | None = None,
+        record_history: bool = True,
     ) -> None:
         fields, args = [], []
         if title is not None:
@@ -268,10 +272,86 @@ class Store:
             args.append(objects)
         if not fields:
             return
+        if record_history and any(value is not None for value in (title, html, text, ink, objects)):
+            self._record_revision(page_id)
         fields.append("updated_at = ?")
         args.append(now_str())
         args.append(page_id)
         self._exec(f"UPDATE pages SET {', '.join(fields)} WHERE id = ?", args)
+
+    def _record_revision(self, page_id: int) -> None:
+        page = self._one(
+            """SELECT id, title, html, text, ink, objects FROM pages WHERE id = ?""",
+            (page_id,),
+        )
+        if not page:
+            return
+        content = (
+            page.get("title") or "",
+            page.get("html") or "",
+            page.get("text") or "",
+            page.get("ink") or "{}",
+            page.get("objects") or "{}",
+        )
+        latest = self._one(
+            """SELECT id, title, html, text, ink, objects, created_at
+               FROM page_revisions WHERE page_id = ? ORDER BY id DESC LIMIT 1""",
+            (page_id,),
+        )
+        if latest and content == (
+            latest["title"],
+            latest["html"],
+            latest["text"],
+            latest["ink"],
+            latest["objects"],
+        ):
+            return
+        if latest:
+            created = parse_dt(latest["created_at"])
+            age = (datetime.now() - created).total_seconds() if created else 9999
+            if age < 60:
+                self.conn.execute(
+                    """UPDATE page_revisions SET title = ?, html = ?, text = ?, ink = ?, objects = ?
+                       WHERE id = ?""",
+                    (*content, latest["id"]),
+                )
+                return
+        self.conn.execute(
+            """INSERT INTO page_revisions(page_id, title, html, text, ink, objects, created_at)
+               VALUES(?, ?, ?, ?, ?, ?, ?)""",
+            (page_id, *content, now_str()),
+        )
+        self.conn.execute(
+            """DELETE FROM page_revisions WHERE page_id = ? AND id NOT IN (
+                   SELECT id FROM page_revisions WHERE page_id = ? ORDER BY id DESC LIMIT 80
+               )""",
+            (page_id, page_id),
+        )
+
+    def list_revisions(self, page_id: int, limit: int = 80) -> list[dict]:
+        return self._all(
+            """SELECT * FROM page_revisions WHERE page_id = ?
+               ORDER BY id DESC LIMIT ?""",
+            (page_id, limit),
+        )
+
+    def get_revision(self, revision_id: int) -> dict | None:
+        return self._one("SELECT * FROM page_revisions WHERE id = ?", (revision_id,))
+
+    def restore_revision(self, revision_id: int) -> int | None:
+        revision = self.get_revision(revision_id)
+        if not revision:
+            return None
+        page_id = int(revision["page_id"])
+        self.update_page(
+            page_id,
+            title=revision["title"],
+            html=revision["html"],
+            text=revision["text"],
+            ink=revision["ink"],
+            objects=revision["objects"],
+        )
+        return page_id
 
     def duplicate_page(self, page_id: int) -> int | None:
         page = self.get_page(page_id)
@@ -893,8 +973,153 @@ class Store:
         return self._all(
             """SELECT a.* FROM assets a
                WHERE NOT EXISTS (SELECT 1 FROM page_assets pa WHERE pa.asset_id = a.id)
-               ORDER BY a.id DESC"""
+            ORDER BY a.id DESC"""
         )
+
+    # ---------------------------------------------------------- 备份与维护
+    def export_backup(self, target: Path | str, app_version: str = "") -> Path:
+        target = Path(target)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="pynote-backup-") as tmp:
+            temp_db = Path(tmp) / "notes.db"
+            destination = sqlite3.connect(temp_db)
+            try:
+                self.conn.backup(destination)
+            finally:
+                destination.close()
+            manifest = {
+                "app": "PyNote",
+                "app_version": app_version,
+                "schema_version": SCHEMA_VERSION,
+                "created_at": now_str(),
+            }
+            temp_zip = target.with_suffix(target.suffix + ".tmp")
+            with zipfile.ZipFile(temp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+                archive.write(temp_db, "notes.db")
+                archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+                for path in sorted(self.asset_dir.rglob("*")):
+                    if path.is_file():
+                        archive.write(path, f"assets/{path.relative_to(self.asset_dir).as_posix()}")
+            temp_zip.replace(target)
+        return target
+
+    def restore_backup(self, source: Path | str) -> None:
+        source = Path(source)
+        with zipfile.ZipFile(source, "r") as archive:
+            names = set(archive.namelist())
+            if "notes.db" not in names:
+                raise ValueError("备份包里没有 notes.db")
+            for name in names:
+                if name.startswith("/") or ".." in Path(name).parts:
+                    raise ValueError("备份包包含不安全的路径")
+            with tempfile.TemporaryDirectory(prefix="pynote-restore-") as tmp:
+                restored_db = Path(tmp) / "notes.db"
+                restored_db.write_bytes(archive.read("notes.db"))
+                check = sqlite3.connect(restored_db)
+                try:
+                    integrity = [row[0] for row in check.execute("PRAGMA integrity_check")]
+                    if integrity != ["ok"]:
+                        raise ValueError("备份数据库完整性检查失败")
+                    version_row = check.execute(
+                        "SELECT value FROM schema_meta WHERE key = 'schema_version'"
+                    ).fetchone()
+                    version = int(version_row[0]) if version_row else 0
+                    if version > SCHEMA_VERSION:
+                        raise ValueError("备份来自更新版本的 PyNote，当前程序无法恢复")
+                finally:
+                    check.close()
+
+                stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+                safety = self.backup_dir / f"notes-before-restore-{stamp}.db"
+                self.conn.commit()
+                destination = sqlite3.connect(safety)
+                try:
+                    self.conn.backup(destination)
+                finally:
+                    destination.close()
+                self.conn.close()
+
+                for suffix in ("", "-wal", "-shm"):
+                    self.db_path.with_name(self.db_path.name + suffix).unlink(missing_ok=True)
+                self.db_path.parent.mkdir(parents=True, exist_ok=True)
+                self.db_path.write_bytes(restored_db.read_bytes())
+
+                if self.asset_dir.exists():
+                    for child in self.asset_dir.rglob("*"):
+                        if child.is_file():
+                            child.unlink(missing_ok=True)
+                self.asset_dir.mkdir(parents=True, exist_ok=True)
+                for name in names:
+                    if not name.startswith("assets/") or name.endswith("/"):
+                        continue
+                    relative = name[len("assets/"):]
+                    destination_path = self.asset_dir / relative
+                    destination_path.parent.mkdir(parents=True, exist_ok=True)
+                    destination_path.write_bytes(archive.read(name))
+
+        self.conn = sqlite3.connect(self.db_path)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA foreign_keys = ON")
+        self.conn.execute("PRAGMA journal_mode = WAL")
+        self.migrated_from = migrate(self.conn, self.db_path, self.backup_dir)
+        self.schema_version = SCHEMA_VERSION
+        self._fts_available = has_fts5(self.conn)
+        self.conn.commit()
+        self.ensure_templates()
+        self.sync_assets()
+
+    def integrity_report(self) -> dict:
+        self.sync_assets()
+        integrity = [row[0] for row in self.conn.execute("PRAGMA integrity_check")]
+        foreign = [dict(row) for row in self.conn.execute("PRAGMA foreign_key_check")]
+        tracked = {row["name"] for row in self._all("SELECT name FROM assets")}
+        files = {
+            path.name for path in self.asset_dir.glob("*") if path.is_file()
+        }
+        orphans = self.orphan_assets()
+        missing_files = [
+            {"name": row["name"], "size": row["size"]}
+            for row in self._all("SELECT name, size FROM assets")
+            if not (self.asset_dir / row["name"]).is_file()
+        ]
+        untracked = sorted(files - tracked)
+        return {
+            "integrity": integrity,
+            "foreign_keys": foreign,
+            "assets": len(tracked),
+            "orphan_assets": orphans,
+            "untracked_files": untracked,
+            "missing_files": missing_files,
+            "ok": integrity == ["ok"] and not foreign,
+            "checked_at": now_str(),
+        }
+
+    def cleanup_orphan_assets(self) -> tuple[int, int]:
+        self.sync_assets()
+        tracked = {row["name"] for row in self._all("SELECT name FROM assets")}
+        orphans = self.orphan_assets()
+        removed = 0
+        freed = 0
+        for asset in orphans:
+            path = self.asset_dir / asset["name"]
+            try:
+                if path.exists():
+                    freed += path.stat().st_size
+                    path.unlink()
+                removed += 1
+            except OSError:
+                continue
+        self.conn.execute("DELETE FROM assets WHERE id NOT IN (SELECT asset_id FROM page_assets)")
+        self.conn.commit()
+        for path in self.asset_dir.glob("*"):
+            if path.is_file() and path.name not in tracked:
+                try:
+                    freed += path.stat().st_size
+                    path.unlink()
+                    removed += 1
+                except OSError:
+                    pass
+        return removed, freed
 
     # ------------------------------------------------------------ 首次示例
     def ensure_seed(self) -> None:

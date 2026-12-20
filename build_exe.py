@@ -187,11 +187,11 @@ def build_launcher(payload: Path) -> Path:
 
 
 def write_release_readme() -> None:
-    text = """PyNote 1.5.1 使用方式
+    text = """PyNote 1.6.0 使用方式
 ================
 
-这一版修复标签保存时报 _show_new 缺失的问题。
-1.5.0 已补齐 1.4 的对象与编辑增强。
+这一版新增页面历史、全量备份/恢复、完整性检查与孤立资源清理、
+崩溃恢复 journal，以及打印预览的边距/缩放/范围选项。
 
 方式一（推荐日常使用）：便携版
   解压 PyNote-Portable.zip，双击 PyNote\\PyNote.exe。

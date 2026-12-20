@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 
 @dataclass(frozen=True)
@@ -282,6 +282,24 @@ def _m008_saved_searches(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_searches_name ON searches(name)")
 
 
+def _m009_page_history(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS page_revisions (
+               id         INTEGER PRIMARY KEY AUTOINCREMENT,
+               page_id    INTEGER NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+               title      TEXT NOT NULL DEFAULT '',
+               html       TEXT NOT NULL DEFAULT '',
+               text       TEXT NOT NULL DEFAULT '',
+               ink        TEXT NOT NULL DEFAULT '{}',
+               objects    TEXT NOT NULL DEFAULT '{}',
+               created_at TEXT NOT NULL
+           )"""
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_page_revisions_page ON page_revisions(page_id, id)"
+    )
+
+
 MIGRATIONS = (
     Migration(1, "基础表", _m001_base),
     Migration(2, "画布字段", _m002_canvas_columns),
@@ -291,6 +309,7 @@ MIGRATIONS = (
     Migration(6, "页面模板", _m006_templates),
     Migration(7, "修复标签全文索引", _m007_repair_fts_tag_trigger),
     Migration(8, "保存搜索与最近搜索", _m008_saved_searches),
+    Migration(9, "页面历史版本", _m009_page_history),
 )
 
 

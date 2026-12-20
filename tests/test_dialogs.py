@@ -4,7 +4,7 @@ import unittest
 
 from PySide6.QtWidgets import QApplication
 
-from pynote.dialogs import PromptDialog, TagDialog
+from pynote.dialogs import PrintOptionsDialog, PromptDialog, TagDialog
 
 
 class DialogTests(unittest.TestCase):
@@ -36,6 +36,14 @@ class DialogTests(unittest.TestCase):
     def test_prompt_dialog_has_no_missing_attribute(self) -> None:
         dialog = PromptDialog(None, "重命名", "名称", "旧名称")
         self.assertEqual(dialog.value(), "旧名称")
+        dialog.deleteLater()
+
+    def test_print_options_defaults(self) -> None:
+        dialog = PrintOptionsDialog(None)
+        self.assertEqual(
+            dialog.value(),
+            {"margin_mm": 15, "scale_percent": 100, "scope": "page"},
+        )
         dialog.deleteLater()
 
 
