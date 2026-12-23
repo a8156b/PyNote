@@ -9,7 +9,8 @@ from pathlib import Path
 from PySide6.QtWidgets import QApplication
 
 from pynote.recovery import RecoveryJournal
-from pynote.store import Store
+from pynote import asset_codec
+from pynote.store import Store, StoreLockedError, database_is_encrypted
 
 PNG_1X1 = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
@@ -87,6 +88,35 @@ class HistoryBackupTests(unittest.TestCase):
         self.assertEqual(pending[0]["title"], "恢复标题")
         journal.clear(self.page_id)
         self.assertEqual(journal.pending(), [])
+
+    def test_encryption_round_trip_and_encrypted_backup(self) -> None:
+        (self.asset_dir / "secret.png").write_bytes(PNG_1X1)
+        self.store.register_asset("secret.png", self.page_id)
+        self.store.enable_encryption("pass1234")
+        self.assertTrue(database_is_encrypted(self.root / "notes.db"))
+        self.assertTrue((self.asset_dir / "secret.png").read_bytes().startswith(b"PyNoteEnc1"))
+        self.assertFalse(asset_codec.load_image("secret.png", self.asset_dir).isNull())
+        journal = RecoveryJournal(self.root / "recovery")
+        journal.write(self.page_id, {"title": "加密日志"})
+        self.assertTrue((self.root / "recovery" / f"page-{self.page_id}.json").read_bytes().startswith(b"PyNoteEnc1"))
+        self.assertEqual(journal.pending()[0]["title"], "加密日志")
+        backup = self.root / "encrypted-backup.zip"
+        self.store.export_backup(backup, "1.6.0")
+        self.assertTrue(self.store.backup_manifest(backup)["encrypted"])
+        self.store.close()
+        with self.assertRaises(StoreLockedError):
+            Store(self.root / "notes.db", self.root / "backups", self.asset_dir)
+        with self.assertRaises(StoreLockedError):
+            Store(self.root / "notes.db", self.root / "backups", self.asset_dir, password="wrong")
+        reopened = Store(
+            self.root / "notes.db", self.root / "backups", self.asset_dir, password="pass1234"
+        )
+        self.assertEqual(reopened.get_page(self.page_id)["text"], "v1")
+        self.assertFalse(asset_codec.load_image("secret.png", self.asset_dir).isNull())
+        reopened.disable_encryption()
+        self.assertFalse(database_is_encrypted(self.root / "notes.db"))
+        self.assertTrue((self.asset_dir / "secret.png").read_bytes().startswith(b"\x89PNG"))
+        reopened.close()
 
 
 if __name__ == "__main__":

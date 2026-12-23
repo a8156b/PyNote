@@ -7,11 +7,11 @@ from pathlib import Path
 
 from PySide6.QtCore import QLockFile, QTimer
 from PySide6.QtGui import QFont, QIcon
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QInputDialog, QLineEdit, QMessageBox
 
 from pynote.config import APP_NAME, APP_VERSION, DATA_DIR, ICON_PATH, ensure_dirs
 from pynote.main_window import MainWindow
-from pynote.store import Store
+from pynote.store import Store, StoreLockedError
 from pynote.theme import UI_FONT
 
 
@@ -54,7 +54,20 @@ def main() -> int:
         return 0
 
     try:
-        store = Store()
+        password = None
+        while True:
+            try:
+                store = Store(password=password)
+                break
+            except StoreLockedError as error:
+                password, accepted = QInputDialog.getText(
+                    None,
+                    "解锁 PyNote",
+                    f"{error}\n请输入访问密码：",
+                    QLineEdit.Password,
+                )
+                if not accepted or not password:
+                    return 0
         store.ensure_seed()
         window = MainWindow(store)
         window.show()

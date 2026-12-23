@@ -6,6 +6,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from . import asset_codec
+
 
 class RecoveryJournal:
     def __init__(self, directory: Path | str) -> None:
@@ -21,7 +23,11 @@ class RecoveryJournal:
         data["saved_at"] = time.time()
         target = self._path(page_id)
         temporary = target.with_suffix(".tmp")
-        temporary.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        if asset_codec.has_key():
+            asset_codec.write_bytes(temporary, raw)
+        else:
+            temporary.write_bytes(raw)
         temporary.replace(target)
 
     def clear(self, page_id: int) -> None:
@@ -34,8 +40,11 @@ class RecoveryJournal:
         entries = []
         for path in sorted(self.directory.glob("page-*.json")):
             try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+                raw = path.read_bytes()
+                if raw.startswith(asset_codec.MAGIC):
+                    raw = asset_codec.read_bytes(path)
+                data = json.loads(raw.decode("utf-8"))
+            except Exception:
                 continue
             if not isinstance(data, dict):
                 continue

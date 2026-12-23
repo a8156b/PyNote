@@ -187,11 +187,12 @@ def build_launcher(payload: Path) -> Path:
 
 
 def write_release_readme() -> None:
-    text = """PyNote 1.6.0 使用方式
+    text = """PyNote 1.6.1 使用方式
 ================
 
-这一版新增页面历史、全量备份/恢复、完整性检查与孤立资源清理、
-崩溃恢复 journal，以及打印预览的边距/缩放/范围选项。
+这一版补齐 1.4/1.5 收尾项：图片多选、墨迹套索选择移动、
+matplotlib LaTeX 公式、页面拆分合并保留画布、可选文字 PDF、
+文本文档打印缩放，以及数据库与资源访问密码加密。
 
 方式一（推荐日常使用）：便携版
   解压 PyNote-Portable.zip，双击 PyNote\\PyNote.exe。

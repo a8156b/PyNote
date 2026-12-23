@@ -2,14 +2,15 @@
 from __future__ import annotations
 
 import math
+import copy
 import uuid
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QImage, QKeySequence, QPainter, QPen, QTransform
+from PySide6.QtGui import QColor, QImage, QKeySequence, QPainter, QPen, QPolygonF, QTransform
 from PySide6.QtWidgets import QDialog, QInputDialog, QMenu, QWidget
 
-from .config import ASSET_DIR
+from . import asset_codec
 from .canvas_data import decode_json, encode_ink, encode_objects, normalize_ink, normalize_objects
 from .canvas_commands import (
     CanvasCommand,
@@ -20,6 +21,7 @@ from .canvas_commands import (
     ObjectRemoved,
     StrokeAdded,
     StrokesCleared,
+    StrokesReplaced,
     geometry_of,
 )
 from .drawing import SHAPE_KEYS, Stroke, paint_stroke
@@ -46,12 +48,13 @@ class FloatingImageItem(QWidget):
         self._hover = False
         self._dragging = False
         self._resizing = False
+        self._group_starts: list[tuple[object, tuple[float, float, float, float]]] = []
         self._press_global = QPointF()
         self._start = (0.0, 0.0, 0.0, 0.0)
         self._moved = False
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
-        self.setToolTip("拖动移动图片 · 右下角拖动缩放 · Delete 删除")
+        self.setToolTip("拖动移动图片 · 右下角拖动缩放 · Ctrl+点击多选 · Delete 删除")
         self.setAttribute(Qt.WA_NoSystemBackground, True)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setCursor(Qt.OpenHandCursor)
@@ -110,7 +113,13 @@ class FloatingImageItem(QWidget):
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() != Qt.LeftButton:
             return
-        self._selected = True
+        if event.modifiers() & Qt.ControlModifier:
+            self.overlay.select_object(self, additive=True)
+            self.setFocus()
+            event.accept()
+            return
+        if not self.overlay.is_object_selected(self):
+            self.overlay.select_object(self, additive=False)
         self.setFocus()
         self.raise_()
         self.overlay.raise_()
@@ -123,9 +132,16 @@ class FloatingImageItem(QWidget):
             float(self.data.get("h", 100)),
         )
         self._moved = False
+        targets = self.overlay.selected_object_items(self)
+        self._group_starts = [
+            (target, geometry_of(target.data))
+            for target in targets
+            if target is not self
+        ]
         if self._on_handle(event.position().toPoint()):
             self._resizing = True
             self._dragging = False
+            self._group_starts = []
             self.setCursor(Qt.SizeFDiagCursor)
         else:
             self._dragging = True
@@ -150,6 +166,16 @@ class FloatingImageItem(QWidget):
             self.data["x"] = max(0.0, min(max_x, self._start[0] + delta.x()))
             self.data["y"] = max(0.0, min(max_y, self._start[1] + delta.y()))
             self.sync_position()
+            for target, start in self._group_starts:
+                if target.data.get("lock_position"):
+                    continue
+                start_x, start_y, start_w, start_h = start
+                max_target_x = max(0.0, viewport.width() - start_w)
+                max_target_y = max(0.0, doc_height - start_h)
+                target.data["x"] = max(0.0, min(max_target_x, start_x + delta.x()))
+                target.data["y"] = max(0.0, min(max_target_y, start_y + delta.y()))
+                target.sync_position()
+                target.update()
         elif self._resizing:
             delta = event.globalPosition() - self._press_global
             if abs(delta.x()) > 0.5:
@@ -203,6 +229,14 @@ class FloatingImageItem(QWidget):
                     self.data, self._start, geometry_of(self.data)
                 )
                 self.changed.emit()
+                for target, start in self._group_starts:
+                    if target.data.get("lock_position"):
+                        continue
+                    after = geometry_of(target.data)
+                    if after != tuple(float(value) for value in start):
+                        self.overlay.record_object_geometry(target.data, start, after)
+                        target.changed.emit()
+            self._group_starts = []
             event.accept()
 
     def wheelEvent(self, event) -> None:  # noqa: N802
@@ -215,13 +249,14 @@ class FloatingImageItem(QWidget):
         super().wheelEvent(event)
 
     def focusOutEvent(self, event) -> None:  # noqa: N802
-        self._selected = False
+        if not self.overlay.is_object_selected(self):
+            self._selected = False
         self.update()
         super().focusOutEvent(event)
 
     def keyPressEvent(self, event) -> None:  # noqa: N802
         if event.key() in (Qt.Key_Delete, Qt.Key_Backspace):
-            self.overlay.remove_image_item(self)
+            self.overlay.delete_image_items(self)
             return
         if event.matches(QKeySequence.Undo):
             self.overlay.undo()
@@ -263,29 +298,31 @@ class FloatingImageItem(QWidget):
         super().keyPressEvent(event)
 
     def contextMenuEvent(self, event) -> None:  # noqa: N802
+        if not self.overlay.is_object_selected(self):
+            self.overlay.select_object(self)
         menu = QMenu(self)
         if str(self.data.get("type") or "") != "file":
-            menu.addAction("顺时针旋转 90°", lambda: self.overlay.rotate_image_item(self, 90))
-            menu.addAction("旋转 180°", lambda: self.overlay.rotate_image_item(self, 180))
-            menu.addAction("水平翻转", lambda: self.overlay.flip_image_item(self, True))
-            menu.addAction("垂直翻转", lambda: self.overlay.flip_image_item(self, False))
-            menu.addAction("裁剪…", lambda: self.overlay.crop_image_item(self))
+            menu.addAction("顺时针旋转 90°", lambda: self.overlay.rotate_image_items(self, 90))
+            menu.addAction("旋转 180°", lambda: self.overlay.rotate_image_items(self, 180))
+            menu.addAction("水平翻转", lambda: self.overlay.flip_image_items(self, True))
+            menu.addAction("垂直翻转", lambda: self.overlay.flip_image_items(self, False))
+            menu.addAction("裁剪…", lambda: self.overlay.crop_image_items(self))
             menu.addSeparator()
             aspect = menu.addAction("锁定比例")
             aspect.setCheckable(True)
             aspect.setChecked(bool(self.data.get("lock_aspect", True)))
             aspect.triggered.connect(
-                lambda checked: self.overlay.set_object_lock(self, "lock_aspect", checked)
+                lambda checked: self.overlay.set_object_lock_for(self, "lock_aspect", checked)
             )
         position = menu.addAction("锁定位置")
         position.setCheckable(True)
         position.setChecked(bool(self.data.get("lock_position", False)))
         position.triggered.connect(
-            lambda checked: self.overlay.set_object_lock(self, "lock_position", checked)
+            lambda checked: self.overlay.set_object_lock_for(self, "lock_position", checked)
         )
         menu.addSeparator()
-        menu.addAction("置于顶层", lambda: self.overlay.bring_object_to_front(self))
-        menu.addAction("置于底层", lambda: self.overlay.send_object_to_back(self))
+        menu.addAction("置于顶层", lambda: self.overlay.bring_objects_to_front(self))
+        menu.addAction("置于底层", lambda: self.overlay.send_objects_to_back(self))
         align_menu = menu.addMenu("对齐页面")
         for label, edge in (
             ("左对齐", "left"),
@@ -295,10 +332,10 @@ class FloatingImageItem(QWidget):
             ("垂直居中", "middle"),
             ("底对齐", "bottom"),
         ):
-            align_menu.addAction(label, lambda _=False, value=edge: self.overlay.align_object(self, value))
+            align_menu.addAction(label, lambda _=False, value=edge: self.overlay.align_objects(self, value))
         menu.addSeparator()
         delete = menu.addAction("删除图片")
-        delete.triggered.connect(lambda: self.overlay.remove_image_item(self))
+        delete.triggered.connect(lambda: self.overlay.delete_image_items(self))
         menu.exec(event.globalPos())
 
 
@@ -320,6 +357,8 @@ class FloatingFileItem(FloatingImageItem):
         super().mouseDoubleClickEvent(event)
 
     def contextMenuEvent(self, event) -> None:  # noqa: N802
+        if not self.overlay.is_object_selected(self):
+            self.overlay.select_object(self)
         menu = QMenu(self)
         open_action = menu.addAction("打开附件")
         open_action.triggered.connect(lambda: open_attachment(self, self.data))
@@ -353,6 +392,8 @@ class FloatingTextItem(FloatingImageItem):
         super().mouseDoubleClickEvent(event)
 
     def contextMenuEvent(self, event) -> None:  # noqa: N802
+        if not self.overlay.is_object_selected(self):
+            self.overlay.select_object(self)
         menu = QMenu(self)
         menu.addAction("编辑文本", lambda: self.overlay.edit_text_object(self))
         menu.addSeparator()
@@ -373,6 +414,7 @@ class InkOverlay(QWidget):
         self.strokes: list[Stroke] = []
         self.objects: list[dict] = []
         self.image_items: list[FloatingImageItem] = []
+        self._selected_object_ids: set[str] = set()
         self._active = False
         self._mode = "pen"
         self._shape = "free"
@@ -383,6 +425,14 @@ class InkOverlay(QWidget):
         self._opacity = 1.0
         self._arrow = "end"
         self._current: Stroke | None = None
+        self._selected_strokes: list[Stroke] = []
+        self._selecting = False
+        self._lasso_points: list[QPointF] = []
+        self._moving_selection = False
+        self._move_start = QPointF()
+        self._move_delta = QPointF()
+        self._move_pairs: list[tuple[Stroke, list[QPointF]]] = []
+        self._move_before: list[Stroke] = []
         self._undo_stack: list[CanvasCommand] = []
         self._redo_stack: list[CanvasCommand] = []
         self.canvas_width = 0.0
@@ -427,6 +477,8 @@ class InkOverlay(QWidget):
         if active:
             self.raise_()
             self.setFocus()
+        else:
+            self.clear_stroke_selection()
         self.update()
 
     # ------------------------------------------------------------------ 工具
@@ -476,6 +528,39 @@ class InkOverlay(QWidget):
         self.changed.emit()
         self.stateChanged.emit()
 
+    # -------------------------------------------------------- 对象多选
+    def is_object_selected(self, item: "FloatingImageItem") -> bool:
+        return str(item.data.get("id", "")) in self._selected_object_ids
+
+    def select_object(self, item: "FloatingImageItem", additive: bool = False) -> None:
+        object_id = str(item.data.get("id", ""))
+        if additive:
+            if object_id in self._selected_object_ids:
+                self._selected_object_ids.discard(object_id)
+            else:
+                self._selected_object_ids.add(object_id)
+        else:
+            self._selected_object_ids = {object_id}
+        for widget in self.image_items:
+            widget._selected = str(widget.data.get("id", "")) in self._selected_object_ids
+            widget.update()
+
+    def clear_object_selection(self) -> None:
+        self._selected_object_ids.clear()
+        for widget in self.image_items:
+            widget._selected = False
+            widget.update()
+
+    def selected_object_items(self, item: "FloatingImageItem") -> list["FloatingImageItem"]:
+        if not self.is_object_selected(item):
+            return [item]
+        selected = [
+            widget
+            for widget in self.image_items
+            if str(widget.data.get("id", "")) in self._selected_object_ids
+        ]
+        return selected or [item]
+
     def undo(self) -> None:
         if not self._undo_stack:
             return
@@ -514,6 +599,52 @@ class InkOverlay(QWidget):
 
     def _history_set_strokes(self, strokes: list[Stroke]) -> None:
         self.strokes[:] = list(strokes)
+        self.clear_stroke_selection()
+        self.update()
+
+    # -------------------------------------------------------- 墨迹选择/移动
+    def clear_stroke_selection(self) -> None:
+        self._selected_strokes.clear()
+        self._moving_selection = False
+        self._selecting = False
+        self._lasso_points.clear()
+
+    def stroke_selection_bounds(self) -> QRectF:
+        if not self._selected_strokes:
+            return QRectF()
+        points = [point for stroke in self._selected_strokes for point in stroke.points]
+        if not points:
+            return QRectF()
+        xs = [point.x() for point in points]
+        ys = [point.y() for point in points]
+        return QRectF(min(xs) - 6, min(ys) - 6, max(xs) - min(xs) + 12, max(ys) - min(ys) + 12)
+
+    def delete_selected_strokes(self) -> None:
+        if not self._selected_strokes:
+            return
+        selected = set(id(stroke) for stroke in self._selected_strokes)
+        before = copy.deepcopy(self.strokes)
+        after = [stroke for stroke in self.strokes if id(stroke) not in selected]
+        self.strokes[:] = after
+        self.clear_stroke_selection()
+        self._record(StrokesReplaced(before, after))
+        self._notify_canvas_changed()
+
+    def _lasso_contains(self, point: QPointF) -> bool:
+        polygon = QPolygonF(self._lasso_points)
+        return polygon.containsPoint(point, Qt.OddEvenFill)
+
+    def _finish_lasso(self) -> None:
+        if len(self._lasso_points) >= 3:
+            self._selected_strokes = [
+                stroke
+                for stroke in self.strokes
+                if any(self._lasso_contains(point) for point in stroke.points)
+            ]
+        else:
+            self._selected_strokes = []
+        self._selecting = False
+        self._lasso_points.clear()
         self.update()
 
     def record_object_geometry(
@@ -527,6 +658,7 @@ class InkOverlay(QWidget):
         self._record(ObjectGeometry(str(data.get("id", "")), tuple(before), tuple(after)))
 
     def _history_remove_object(self, object_id: str) -> None:
+        self._selected_object_ids.discard(str(object_id))
         for index, data in enumerate(self.objects):
             if str(data.get("id", "")) == object_id:
                 del self.objects[index]
@@ -570,7 +702,7 @@ class InkOverlay(QWidget):
                 if index < len(self.image_items):
                     item = self.image_items[index]
                     if str(existing.get("type") or "") != "file":
-                        image = QImage(str(ASSET_DIR / str(existing.get("name") or "")))
+                        image = asset_codec.load_image(str(existing.get("name") or ""))
                         if not image.isNull():
                             item.image = image
                     item.sync_position()
@@ -596,9 +728,8 @@ class InkOverlay(QWidget):
     def _save_image_asset(self, image: QImage) -> str | None:
         if image.isNull():
             return None
-        ASSET_DIR.mkdir(parents=True, exist_ok=True)
         name = f"{uuid.uuid4().hex}.png"
-        if not image.save(str(ASSET_DIR / name), "PNG"):
+        if not asset_codec.save_image(name, image):
             return None
         return name
 
@@ -644,6 +775,9 @@ class InkOverlay(QWidget):
         if dialog.exec() != QDialog.Accepted:
             return
         left, top, width, height = dialog.value()
+        self._crop_item_pixels(item, left, top, width, height)
+
+    def _crop_item_pixels(self, item: FloatingImageItem, left: int, top: int, width: int, height: int) -> None:
         cropped = item.image.copy(left, top, width, height)
         saved = self._save_image_asset(cropped)
         if saved is None:
@@ -656,6 +790,60 @@ class InkOverlay(QWidget):
         after["w"] = max(24.0, float(after.get("w", 100)) * width / old_width)
         after["h"] = max(24.0, float(after.get("h", 100)) * height / old_height)
         self._apply_object_data(item, after)
+
+    def rotate_image_items(self, item: FloatingImageItem, degrees: int) -> None:
+        for target in self.selected_object_items(item):
+            self.rotate_image_item(target, degrees)
+
+    def flip_image_items(self, item: FloatingImageItem, horizontal: bool) -> None:
+        for target in self.selected_object_items(item):
+            self.flip_image_item(target, horizontal)
+
+    def crop_image_items(self, item: FloatingImageItem) -> None:
+        targets = [
+            target
+            for target in self.selected_object_items(item)
+            if str(target.data.get("type") or "") != "file"
+            and str(target.data.get("type") or "") != "text"
+            and not target.image.isNull()
+        ]
+        if not targets:
+            return
+        first = targets[0]
+        dialog = CropDialog(self, first.image.width(), first.image.height())
+        if dialog.exec() != QDialog.Accepted:
+            return
+        left, top, width, height = dialog.value()
+        base_w = max(1, first.image.width())
+        base_h = max(1, first.image.height())
+        ratios = (left / base_w, top / base_h, width / base_w, height / base_h)
+        for target in targets:
+            image_w, image_h = target.image.width(), target.image.height()
+            cut_left = min(image_w - 1, round(ratios[0] * image_w))
+            cut_top = min(image_h - 1, round(ratios[1] * image_h))
+            cut_width = max(1, min(image_w - cut_left, round(ratios[2] * image_w)))
+            cut_height = max(1, min(image_h - cut_top, round(ratios[3] * image_h)))
+            self._crop_item_pixels(target, cut_left, cut_top, cut_width, cut_height)
+
+    def set_object_lock_for(self, item: FloatingImageItem, key: str, locked: bool) -> None:
+        for target in self.selected_object_items(item):
+            self.set_object_lock(target, key, locked)
+
+    def bring_objects_to_front(self, item: FloatingImageItem) -> None:
+        for target in self.selected_object_items(item):
+            self.bring_object_to_front(target)
+
+    def send_objects_to_back(self, item: FloatingImageItem) -> None:
+        for target in reversed(self.selected_object_items(item)):
+            self.send_object_to_back(target)
+
+    def align_objects(self, item: FloatingImageItem, edge: str) -> None:
+        for target in self.selected_object_items(item):
+            self.align_object(target, edge)
+
+    def delete_image_items(self, item: FloatingImageItem) -> None:
+        for target in list(self.selected_object_items(item)):
+            self.remove_image_item(target)
 
     def set_object_lock(self, item: FloatingImageItem, key: str, locked: bool) -> None:
         after = dict(item.data)
@@ -755,7 +943,7 @@ class InkOverlay(QWidget):
 
     # ------------------------------------------------------------------ 墨迹
     def paintEvent(self, event) -> None:  # noqa: N802
-        if not self.strokes and self._current is None:
+        if not self.strokes and self._current is None and not self._selecting:
             return
         image = QImage(self.size(), QImage.Format_ARGB32_Premultiplied)
         image.fill(Qt.transparent)
@@ -767,6 +955,19 @@ class InkOverlay(QWidget):
             paint_stroke(painter, stroke)
         if self._current is not None:
             paint_stroke(painter, self._current)
+        if self._selected_strokes:
+            bounds = self.stroke_selection_bounds()
+            painter.setPen(QPen(QColor(self.theme.c["accent"]), 1.5, Qt.DashLine))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRoundedRect(bounds, 4, 4)
+        if self._selecting and len(self._lasso_points) > 1:
+            painter.setPen(QPen(QColor(self.theme.c["accent"]), 1.5, Qt.DashLine))
+            painter.setBrush(Qt.NoBrush)
+            polygon = QPolygonF(self._lasso_points)
+            if len(self._lasso_points) >= 3:
+                painter.drawPolygon(polygon)
+            else:
+                painter.drawPolyline(polygon)
         painter.end()
         screen = QPainter(self)
         screen.drawImage(0, 0, image)
@@ -777,6 +978,27 @@ class InkOverlay(QWidget):
             return
         scroll_x, scroll_y = self.scroll_offset()
         point = QPointF(event.position().x() + scroll_x, event.position().y() + scroll_y)
+        if event.modifiers() & Qt.ControlModifier:
+            self._current = None
+            self._selecting = True
+            self._selected_strokes.clear()
+            self._lasso_points = [point]
+            self.update()
+            event.accept()
+            return
+        if self._selected_strokes and self.stroke_selection_bounds().contains(point):
+            self._moving_selection = True
+            self._move_start = point
+            self._move_delta = QPointF()
+            self._move_before = copy.deepcopy(self.strokes)
+            self._move_pairs = [
+                (stroke, [QPointF(p) for p in stroke.points])
+                for stroke in self._selected_strokes
+            ]
+            event.accept()
+            return
+        if self._selected_strokes:
+            self.clear_stroke_selection()
         self._current = Stroke(
             [point],
             QColor(self._color),
@@ -792,6 +1014,24 @@ class InkOverlay(QWidget):
         event.accept()
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._selecting and self._active and (event.buttons() & Qt.LeftButton):
+            scroll_x, scroll_y = self.scroll_offset()
+            point = QPointF(event.position().x() + scroll_x, event.position().y() + scroll_y)
+            if not self._lasso_points or (point - self._lasso_points[-1]).manhattanLength() > 0.8:
+                self._lasso_points.append(point)
+            self.update()
+            event.accept()
+            return
+        if self._moving_selection and self._active and (event.buttons() & Qt.LeftButton):
+            scroll_x, scroll_y = self.scroll_offset()
+            point = QPointF(event.position().x() + scroll_x, event.position().y() + scroll_y)
+            delta = point - self._move_start
+            self._move_delta = delta
+            for stroke, original in self._move_pairs:
+                stroke.points = [QPointF(p.x() + delta.x(), p.y() + delta.y()) for p in original]
+            self.update()
+            event.accept()
+            return
         if not self._active or self._current is None or not (event.buttons() & Qt.LeftButton):
             return
         scroll_x, scroll_y = self.scroll_offset()
@@ -837,6 +1077,26 @@ class InkOverlay(QWidget):
         super().leaveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() != Qt.LeftButton:
+            return
+        if self._selecting:
+            self._finish_lasso()
+            event.accept()
+            return
+        if self._moving_selection:
+            self._moving_selection = False
+            if self._move_delta.manhattanLength() > 0.5:
+                self._selected_strokes = [
+                    stroke
+                    for stroke in self.strokes
+                    if any(stroke is pair[0] for pair in self._move_pairs)
+                ]
+                self._record(StrokesReplaced(self._move_before, copy.deepcopy(self.strokes)))
+                self._notify_canvas_changed()
+            self._move_pairs = []
+            self._move_before = []
+            event.accept()
+            return
         if event.button() != Qt.LeftButton or self._current is None:
             return
         if self._shape != "free" and (
@@ -864,6 +1124,15 @@ class InkOverlay(QWidget):
         super().wheelEvent(event)
 
     def keyPressEvent(self, event) -> None:  # noqa: N802
+        if self._selected_strokes and event.key() in (Qt.Key_Delete, Qt.Key_Backspace):
+            self.delete_selected_strokes()
+            event.accept()
+            return
+        if self._selected_strokes and event.key() == Qt.Key_Escape:
+            self.clear_stroke_selection()
+            self.update()
+            event.accept()
+            return
         if event.matches(QKeySequence.Undo):
             self.undo()
             return
@@ -956,8 +1225,7 @@ class InkOverlay(QWidget):
             item = FloatingTextItem(self, data)
             item.changed.connect(self._on_object_changed)
             return item
-        path = ASSET_DIR / str(data["name"])
-        image = QImage(str(path))
+        image = asset_codec.load_image(str(data["name"]))
         if image.isNull():
             return None
         data.setdefault("id", uuid.uuid4().hex)
@@ -992,6 +1260,8 @@ class InkOverlay(QWidget):
         self.stateChanged.emit()
 
     def clear_all(self) -> None:
+        self.clear_stroke_selection()
+        self.clear_object_selection()
         self.strokes.clear()
         self._current = None
         self._undo_stack.clear()

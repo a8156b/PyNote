@@ -35,6 +35,20 @@ class StrokesCleared(CanvasCommand):
         overlay._history_set_strokes([])
 
 
+class StrokesReplaced(CanvasCommand):
+    """替换墨迹列表（框选删除/移动后用于撤销重做）。"""
+
+    def __init__(self, before: list, after: list) -> None:
+        self.before = copy.deepcopy(before)
+        self.after = copy.deepcopy(after)
+
+    def undo(self, overlay) -> None:
+        overlay._history_set_strokes(self.before)
+
+    def redo(self, overlay) -> None:
+        overlay._history_set_strokes(self.after)
+
+
 class ObjectAdded(CanvasCommand):
     def __init__(self, data: dict, index: int) -> None:
         self.data = copy.deepcopy(data)

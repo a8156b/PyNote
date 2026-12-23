@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import html
+import io
 import re
 
 SYMBOLS = {
@@ -41,3 +42,30 @@ def latex_to_html(source: str) -> str:
     text = re.sub(r"_([A-Za-z0-9])", r"<sub>\1</sub>", text)
     text = text.replace("\\,", " ").replace("\\;", " ").replace("\\!", "")
     return text
+
+
+def render_formula_png(source: str, color: str = "#111111", font_size: float = 14, dpi: int = 200) -> bytes:
+    """用 matplotlib mathtext 排版完整 LaTeX 公式，返回 PNG 字节。"""
+    expression = str(source or "").strip()
+    if not expression:
+        raise ValueError("公式为空")
+    if not (expression.startswith("$") and expression.endswith("$")):
+        expression = f"${expression}$"
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        from matplotlib import mathtext
+        from matplotlib.font_manager import FontProperties
+    except Exception as error:  # pragma: no cover - depends on optional install
+        raise RuntimeError("公式渲染组件 matplotlib 不可用") from error
+    buffer = io.BytesIO()
+    mathtext.math_to_image(
+        expression,
+        buffer,
+        prop=FontProperties(size=font_size),
+        dpi=dpi,
+        format="png",
+        color=color,
+    )
+    return buffer.getvalue()

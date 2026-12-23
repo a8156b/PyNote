@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import json
+import hashlib
+import base64
 import re
 import sqlite3
 import tempfile
@@ -14,9 +16,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Iterable
 
-from .asset_utils import guess_mime, image_dimensions, sha256_file
+from .asset_utils import guess_mime
+from . import asset_codec
 from .canvas_data import decode_json, normalize_objects
-from .config import ASSET_DIR, BACKUP_DIR, DB_PATH, SECTION_COLORS, ensure_dirs
+from .config import ASSET_DIR, BACKUP_DIR, DATA_DIR, DB_PATH, SECTION_COLORS, ensure_dirs
 from .migrations import SCHEMA_VERSION, has_fts5, migrate
 from .templates import BUILTIN_TEMPLATES
 from .todo_shapes import parse_todo_line
@@ -42,12 +45,27 @@ _TAGS_SUBQUERY = """(SELECT group_concat(t.name, ', ')
                       WHERE pt.page_id = p.id) AS tags"""
 
 
+class StoreLockedError(RuntimeError):
+    """数据库已加密，需要正确密码才能打开。"""
+
+
+def database_is_encrypted(path: Path | str) -> bool:
+    target = Path(path)
+    if not target.exists() or target.stat().st_size == 0:
+        return False
+    try:
+        return target.read_bytes()[:16] != b"SQLite format 3\x00"
+    except OSError:
+        return False
+
+
 class Store:
     def __init__(
         self,
         db_path: Path | str = DB_PATH,
         backup_dir: Path | str = BACKUP_DIR,
         asset_dir: Path | str = ASSET_DIR,
+        password: str | None = None,
     ) -> None:
         ensure_dirs()
         self.db_path = Path(db_path)
@@ -56,10 +74,19 @@ class Store:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.backup_dir.mkdir(parents=True, exist_ok=True)
         self.asset_dir.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(self.db_path)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA foreign_keys = ON")
-        self.conn.execute("PRAGMA journal_mode = WAL")
+        encrypted = database_is_encrypted(self.db_path)
+        self.password: str | None = None
+        self._asset_key: bytes | None = None
+        if encrypted and not password:
+            raise StoreLockedError("数据库已加密，请输入访问密码")
+        if encrypted and password:
+            self.conn = self._sqlcipher_connection(self.db_path, password)
+            self.password = str(password)
+        else:
+            self.conn = sqlite3.connect(self.db_path)
+            self.conn.row_factory = sqlite3.Row
+            self.conn.execute("PRAGMA foreign_keys = ON")
+            self.conn.execute("PRAGMA journal_mode = WAL")
         try:
             self.migrated_from = migrate(self.conn, self.db_path, self.backup_dir)
         except Exception:
@@ -68,6 +95,7 @@ class Store:
         self.schema_version = SCHEMA_VERSION
         self._fts_available = has_fts5(self.conn)
         self.conn.commit()
+        self._apply_asset_key()
         self.ensure_templates()
         self.backup()
         self.sync_assets()
@@ -77,8 +105,152 @@ class Store:
         try:
             self.conn.commit()
             self.conn.close()
+        except Exception:
+            pass
+        self._asset_key = None
+        asset_codec.set_key(None)
+        asset_codec.cleanup_materialized()
+
+    @staticmethod
+    def _sqlcipher_connection(path: Path | str, password: str, verify: bool = True):
+        from sqlcipher3 import dbapi2 as sqlcipher
+
+        conn = sqlcipher.connect(str(path))
+        escaped = str(password).replace("'", "''")
+        conn.execute(f"PRAGMA key = '{escaped}'")
+        conn.row_factory = sqlcipher.Row
+        if verify:
+            try:
+                conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
+            except Exception as error:
+                conn.close()
+                raise StoreLockedError("访问密码错误") from error
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA journal_mode = WAL")
+        return conn
+
+    def _new_backup_connection(self, path: Path):
+        if self.password:
+            return self._sqlcipher_connection(path, self.password, verify=False)
+        return sqlite3.connect(path)
+
+    def _apply_asset_key(self) -> None:
+        self._asset_key = None
+        if self.password:
+            row = self._one("SELECT value FROM schema_meta WHERE key = 'asset_salt'")
+            if row and row.get("value"):
+                try:
+                    self._asset_key = asset_codec.derive_key(
+                        self.password, base64.b64decode(row["value"])
+                    )
+                except Exception:
+                    self._asset_key = None
+        asset_codec.set_key(self._asset_key)
+
+    def enable_encryption(self, password: str) -> None:
+        if self.password:
+            raise ValueError("数据库已经加密")
+        if not str(password or "").strip():
+            raise ValueError("访问密码不能为空")
+        password = str(password)
+        self.conn.commit()
+        try:
+            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         except sqlite3.Error:
             pass
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        safety = self.backup_dir / f"notes-pre-encryption-{stamp}.db"
+        destination = sqlite3.connect(safety)
+        try:
+            self.conn.backup(destination)
+        finally:
+            destination.close()
+
+        temporary = self.db_path.with_name(self.db_path.name + ".enc-tmp")
+        temporary.unlink(missing_ok=True)
+        from sqlcipher3 import dbapi2 as sqlcipher
+
+        source = sqlcipher.connect(str(self.db_path))
+        try:
+            source.execute(
+                "ATTACH DATABASE ? AS encrypted KEY ?",
+                (str(temporary), password),
+            )
+            source.execute("SELECT sqlcipher_export('encrypted')")
+            source.commit()
+            source.execute("DETACH DATABASE encrypted")
+        finally:
+            source.close()
+        self.conn.close()
+        for suffix in ("", "-wal", "-shm"):
+            self.db_path.with_name(self.db_path.name + suffix).unlink(missing_ok=True)
+        temporary.replace(self.db_path)
+        self.password = password
+        self.conn = self._sqlcipher_connection(self.db_path, password)
+        salt = asset_codec.new_salt()
+        self._exec(
+            "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('asset_salt', ?)",
+            (base64.b64encode(salt).decode("ascii"),),
+        )
+        self._asset_key = asset_codec.derive_key(password, salt)
+        asset_codec.set_key(self._asset_key)
+        for path in sorted(self.asset_dir.glob("*")):
+            if path.is_file() and not path.name.endswith(".tmp"):
+                data = path.read_bytes()
+                if not data.startswith(asset_codec.MAGIC):
+                    asset_codec.write_bytes(path, data)
+        recovery_dir = DATA_DIR / "recovery"
+        if recovery_dir.exists():
+            for path in recovery_dir.glob("page-*.json"):
+                if path.is_file():
+                    data = path.read_bytes()
+                    if not data.startswith(asset_codec.MAGIC):
+                        asset_codec.write_bytes(path, data)
+
+    def disable_encryption(self) -> None:
+        if not self.password:
+            raise ValueError("数据库没有加密")
+        self.conn.commit()
+        try:
+            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except Exception:
+            pass
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        safety = self.backup_dir / f"notes-pre-decryption-{stamp}.db"
+        destination = self._new_backup_connection(safety)
+        try:
+            self.conn.backup(destination)
+        finally:
+            destination.close()
+        temporary = self.db_path.with_name(self.db_path.name + ".dec-tmp")
+        temporary.unlink(missing_ok=True)
+        self.conn.execute(
+            "ATTACH DATABASE ? AS plaintext KEY ''",
+            (str(temporary),),
+        )
+        self.conn.execute("SELECT sqlcipher_export('plaintext')")
+        self.conn.commit()
+        self.conn.execute("DETACH DATABASE plaintext")
+        self.conn.close()
+        for suffix in ("", "-wal", "-shm"):
+            self.db_path.with_name(self.db_path.name + suffix).unlink(missing_ok=True)
+        temporary.replace(self.db_path)
+        self.conn = sqlite3.connect(self.db_path)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA foreign_keys = ON")
+        self.conn.execute("PRAGMA journal_mode = WAL")
+        self.password = None
+        self._exec("DELETE FROM schema_meta WHERE key = 'asset_salt'")
+        for path in sorted(self.asset_dir.glob("*")):
+            if path.is_file() and not path.name.endswith(".tmp"):
+                asset_codec.decrypt_file_in_place(path)
+        recovery_dir = DATA_DIR / "recovery"
+        if recovery_dir.exists():
+            for path in recovery_dir.glob("page-*.json"):
+                if path.is_file():
+                    asset_codec.decrypt_file_in_place(path)
+        self._asset_key = None
+        asset_codec.set_key(None)
 
     def _all(self, sql: str, args: Iterable = ()) -> list[dict]:
         return [dict(row) for row in self.conn.execute(sql, tuple(args)).fetchall()]
@@ -100,7 +272,7 @@ class Store:
             if target.exists():
                 return
             tmp = target.with_suffix(".tmp")
-            dest = sqlite3.connect(tmp)
+            dest = self._new_backup_connection(tmp)
             try:
                 self.conn.backup(dest)
             finally:
@@ -112,7 +284,7 @@ class Store:
             )
             for old in backups[:-7]:
                 old.unlink(missing_ok=True)
-        except (sqlite3.Error, OSError):
+        except Exception:
             pass
 
     # -------------------------------------------------------------- 笔记本
@@ -930,14 +1102,15 @@ class Store:
         if row:
             asset_id = int(row["id"])
         else:
-            width, height = image_dimensions(path)
+            data = asset_codec.read_bytes(path)
+            width, height = asset_codec.image_dimensions(data)
             cur = self._exec(
                 """INSERT INTO assets(name, sha256, size, width, height, mime, created_at)
                    VALUES(?, ?, ?, ?, ?, ?, ?)""",
                 (
                     name,
-                    sha256_file(path),
-                    path.stat().st_size,
+                    hashlib.sha256(data).hexdigest(),
+                    len(data),
                     width,
                     height,
                     guess_mime(path),
@@ -982,7 +1155,7 @@ class Store:
         target.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="pynote-backup-") as tmp:
             temp_db = Path(tmp) / "notes.db"
-            destination = sqlite3.connect(temp_db)
+            destination = self._new_backup_connection(temp_db)
             try:
                 self.conn.backup(destination)
             finally:
@@ -992,6 +1165,7 @@ class Store:
                 "app_version": app_version,
                 "schema_version": SCHEMA_VERSION,
                 "created_at": now_str(),
+                "encrypted": bool(self.password),
             }
             temp_zip = target.with_suffix(target.suffix + ".tmp")
             with zipfile.ZipFile(temp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
@@ -1003,7 +1177,18 @@ class Store:
             temp_zip.replace(target)
         return target
 
-    def restore_backup(self, source: Path | str) -> None:
+    @staticmethod
+    def backup_manifest(source: Path | str) -> dict:
+        with zipfile.ZipFile(source, "r") as archive:
+            if "manifest.json" not in archive.namelist():
+                return {}
+            try:
+                data = json.loads(archive.read("manifest.json").decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                return {}
+            return data if isinstance(data, dict) else {}
+
+    def restore_backup(self, source: Path | str, password: str | None = None) -> None:
         source = Path(source)
         with zipfile.ZipFile(source, "r") as archive:
             names = set(archive.namelist())
@@ -1012,10 +1197,26 @@ class Store:
             for name in names:
                 if name.startswith("/") or ".." in Path(name).parts:
                     raise ValueError("备份包包含不安全的路径")
+            manifest = {}
+            if "manifest.json" in names:
+                try:
+                    manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
+                except (ValueError, UnicodeDecodeError):
+                    manifest = {}
+            encrypted_backup = bool(isinstance(manifest, dict) and manifest.get("encrypted"))
+            restore_password = None
+            if encrypted_backup:
+                restore_password = password or self.password
+                if not restore_password:
+                    raise StoreLockedError("备份已加密，需要输入备份密码")
             with tempfile.TemporaryDirectory(prefix="pynote-restore-") as tmp:
                 restored_db = Path(tmp) / "notes.db"
                 restored_db.write_bytes(archive.read("notes.db"))
-                check = sqlite3.connect(restored_db)
+                if encrypted_backup:
+                    check = self._sqlcipher_connection(restored_db, str(restore_password))
+                else:
+                    check = sqlite3.connect(restored_db)
+                    check.row_factory = sqlite3.Row
                 try:
                     integrity = [row[0] for row in check.execute("PRAGMA integrity_check")]
                     if integrity != ["ok"]:
@@ -1032,7 +1233,7 @@ class Store:
                 stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
                 safety = self.backup_dir / f"notes-before-restore-{stamp}.db"
                 self.conn.commit()
-                destination = sqlite3.connect(safety)
+                destination = self._new_backup_connection(safety)
                 try:
                     self.conn.backup(destination)
                 finally:
@@ -1057,14 +1258,19 @@ class Store:
                     destination_path.parent.mkdir(parents=True, exist_ok=True)
                     destination_path.write_bytes(archive.read(name))
 
-        self.conn = sqlite3.connect(self.db_path)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA foreign_keys = ON")
-        self.conn.execute("PRAGMA journal_mode = WAL")
+        self.password = str(restore_password) if encrypted_backup else None
+        if self.password:
+            self.conn = self._sqlcipher_connection(self.db_path, self.password)
+        else:
+            self.conn = sqlite3.connect(self.db_path)
+            self.conn.row_factory = sqlite3.Row
+            self.conn.execute("PRAGMA foreign_keys = ON")
+            self.conn.execute("PRAGMA journal_mode = WAL")
         self.migrated_from = migrate(self.conn, self.db_path, self.backup_dir)
         self.schema_version = SCHEMA_VERSION
         self._fts_available = has_fts5(self.conn)
         self.conn.commit()
+        self._apply_asset_key()
         self.ensure_templates()
         self.sync_assets()
 

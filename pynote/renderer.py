@@ -18,7 +18,7 @@ from PySide6.QtGui import (
 )
 
 from .canvas_data import decode_json, normalize_ink, normalize_objects
-from .config import ASSET_DIR
+from . import asset_codec
 from .drawing import Stroke, paint_stroke
 from .file_card import DEFAULT_COLORS, draw_file_card
 from .text_box import draw_text_box
@@ -40,9 +40,8 @@ class AssetDocument(QTextDocument):
     def loadResource(self, resource_type: int, url: QUrl):  # noqa: N802
         if url.scheme() == "asset":
             name = url.path().lstrip("/")
-            path = ASSET_DIR / name
-            if path.exists() and resource_type == QTextDocument.ResourceType.ImageResource:
-                image = QImage(str(path))
+            if resource_type == QTextDocument.ResourceType.ImageResource:
+                image = asset_codec.load_image(name)
                 if not image.isNull():
                     return image
         return super().loadResource(resource_type, url)
@@ -94,22 +93,71 @@ class PageRenderer:
     def body_html(self) -> str:
         return page_body_html(self.page)
 
+    def header_html(self) -> str:
+        title = escape_html(self.page.get("title") or "无标题页面")
+        created = full_time(self.page.get("created_at"))
+        return (
+            f'<h1 style="font-size:21pt; font-weight:600;">{title}</h1>'
+            f'<p style="color:#8a8a8a; font-size:9.5pt;">创建于 {created} · 由 PyNote 导出</p><hr />'
+        )
+
+    def header_height(self) -> float:
+        doc = AssetDocument()
+        font = QFont(UI_FONT)
+        font.setPointSizeF(11.0)
+        doc.setDefaultFont(font)
+        doc.setDocumentMargin(0)
+        doc.setHtml(self.header_html())
+        doc.setTextWidth(self.content_width)
+        doc.documentLayout().documentSize()
+        return max(1.0, float(doc.size().height()))
+
     def text_document(self, document_margin: float = 10, export_header: bool = True) -> AssetDocument:
         doc = AssetDocument()
         font = QFont(UI_FONT)
         font.setPointSizeF(11.0)
         doc.setDefaultFont(font)
         doc.setDocumentMargin(document_margin)
-        title = escape_html(self.page.get("title") or "无标题页面")
-        created = full_time(self.page.get("created_at"))
-        header = ""
-        if export_header:
-            header = (
-                f'<h1 style="font-size:21pt; font-weight:600;">{title}</h1>'
-                f'<p style="color:#8a8a8a; font-size:9.5pt;">创建于 {created} · 由 PyNote 导出</p><hr />'
-            )
+        header = self.header_html() if export_header else ""
         doc.setHtml(header + self.body_html())
         return doc
+
+    def render_overlay(self, top_offset: float = 0.0, height: float | None = None, scale: int = 2) -> QImage:
+        """只渲染墨迹和浮动对象（透明背景），供可选择文字 PDF 叠加。"""
+        content_width = self.content_width
+        ink_height, strokes, items = self._ink_height, self._strokes, self._items
+        object_height = 0.0
+        for item in items:
+            object_height = max(object_height, float(item["y"]) + float(item["h"]))
+        canvas_height = max(float(height or 0.0), ink_height, object_height, 1.0)
+        image = QImage(
+            max(1, int(content_width * scale)),
+            max(1, int((top_offset + canvas_height) * scale)),
+            QImage.Format_ARGB32_Premultiplied,
+        )
+        image.fill(Qt.transparent)
+        painter = QPainter(image)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.scale(scale, scale)
+        for item in items:
+            target_rect = QRectF(float(item["x"]), top_offset + float(item["y"]), float(item["w"]), float(item["h"]))
+            if str(item.get("type") or "") == "file":
+                draw_file_card(painter, target_rect, item, DEFAULT_COLORS)
+                continue
+            if str(item.get("type") or "") == "text":
+                draw_text_box(painter, target_rect, item, DEFAULT_COLORS)
+                continue
+            image_obj = asset_codec.load_image(str(item["name"]))
+            if not image_obj.isNull():
+                painter.drawImage(target_rect, image_obj)
+        if strokes:
+            painter.save()
+            painter.translate(0, top_offset)
+            for stroke in strokes:
+                paint_stroke(painter, stroke)
+            painter.restore()
+        painter.end()
+        return image
 
     def render_image(self, scale: int = 2) -> QImage:
         """把标题、正文、浮动图片和墨迹合成为一张整页预览图。"""
@@ -179,10 +227,7 @@ class PageRenderer:
             if str(item.get("type") or "") == "text":
                 draw_text_box(painter, target_rect, item, DEFAULT_COLORS)
                 continue
-            path = ASSET_DIR / item["name"]
-            if not path.exists():
-                continue
-            image_obj = QImage(str(path))
+            image_obj = asset_codec.load_image(str(item["name"]))
             if image_obj.isNull():
                 continue
             painter.drawImage(target_rect, image_obj)

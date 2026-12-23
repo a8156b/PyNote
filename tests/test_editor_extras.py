@@ -8,7 +8,7 @@ from unittest.mock import patch
 from PySide6.QtWidgets import QApplication
 
 from pynote.canvas import FloatingTextItem
-from pynote.formula import latex_to_html
+from pynote.formula import latex_to_html, render_formula_png
 from pynote.main_window import MainWindow
 from pynote.store import Store
 
@@ -84,12 +84,15 @@ class EditorExtrasTests(unittest.TestCase):
         self.assertIn("&frasl;", html)
         self.assertIn("√(x)", html)
         self.assertIn("α", html)
+        self.assertTrue(render_formula_png(r"\frac{1}{2}").startswith(b"\x89PNG"))
+        before = len(self.overlay.objects)
         with patch(
             "pynote.editor_insert.QInputDialog.getText",
             return_value=(r"\frac{1}{2}", True),
         ):
             self.editor._insert_formula()
-        self.assertIn("1", self.editor.editor.toPlainText())
+        self.assertEqual(len(self.overlay.objects), before + 1)
+        self.assertFalse(self.overlay.image_items[-1].image.isNull())
 
 
 if __name__ == "__main__":

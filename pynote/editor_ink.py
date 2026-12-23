@@ -31,6 +31,7 @@ class InkModeMixin:
 
         label = QLabel("绘图层", bar)
         label.setObjectName("InkLabel")
+        label.setToolTip("Ctrl+拖动框选墨迹；选中后拖动可移动，Delete 删除，Esc 取消选择")
         layout.addWidget(label)
         layout.addSpacing(5)
 

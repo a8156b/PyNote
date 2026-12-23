@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import uuid
-import shutil
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, Qt
@@ -19,9 +18,10 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QDialog, QFileDialog, QInputDialog, QMenu, QMessageBox
 
 from .config import ASSET_DIR, ensure_dirs
+from . import asset_codec
 from .dialogs import AttachmentDialog, InsertLinkDialog, InsertTableDialog
 from .editor_constants import BODY_PT, MAX_IMAGE_H, MAX_IMAGE_W
-from .formula import latex_to_html
+from .formula import render_formula_png
 from .theme import UI_FONT
 from .todo_shapes import SHAPES, TodoShape, get_shape, parse_todo_line
 from .utils import escape_html
@@ -181,7 +181,7 @@ class InsertMixin:
             if copy_to_library:
                 asset = f"{uuid.uuid4().hex}{path.suffix.lower()}"
                 try:
-                    shutil.copy2(path, ASSET_DIR / asset)
+                    asset_codec.copy_file(path, asset)
                 except OSError as error:
                     QMessageBox.warning(self, "附件插入失败", f"无法复制文件：\n{path}\n\n{error}")
                     continue
@@ -247,19 +247,21 @@ class InsertMixin:
 
     def _insert_formula(self) -> None:
         source, accepted = QInputDialog.getText(
-            self, "插入公式", "输入 LaTeX 或简单公式（支持常用符号、上下标、分数、根号）", text="E = mc^2"
+            self, "插入公式", "输入 LaTeX 公式（由 matplotlib mathtext 排版）", text="E = mc^2"
         )
         if not accepted or not str(source or "").strip():
             return
-        cursor = self.editor.textCursor()
-        if cursor.block().text().strip():
-            cursor.insertBlock()
-        body = latex_to_html(source)
-        cursor.insertHtml(
-            f'<p align="center" style="font-family:\'Cambria Math\',\'Segoe UI\'; '
-            f'font-size:12pt; margin:6px 0;">{body}</p>'
-        )
-        self.editor.setTextCursor(cursor)
+        try:
+            data = render_formula_png(source, self.theme.c["text"])
+            image = QImage.fromData(data, "PNG")
+            if image.isNull():
+                raise ValueError("无法生成公式图片")
+            image.setDevicePixelRatio(2.0)
+            self._insert_qimage(image, max_width=min(MAX_IMAGE_W, 620))
+        except Exception as error:
+            QMessageBox.warning(self, "公式错误", f"无法排版这个公式：\n{error}")
+            return
+        self._sync_canvas_view()
         self.editor.setFocus()
 
     def _insert_qimage(self, image: QImage, max_width: int = MAX_IMAGE_W, offset: int = 0) -> None:
@@ -269,8 +271,7 @@ class InsertMixin:
         viewport = self.editor.viewport()
         max_width = min(max_width, max(240, viewport.width() - 18))
         name = f"{uuid.uuid4().hex}.png"
-        target = ASSET_DIR / name
-        if not image.save(str(target), "PNG"):
+        if not asset_codec.save_image(name, image):
             return
         ratio = image.devicePixelRatio() or 1.0
         width, height = image.width() / ratio, image.height() / ratio
@@ -320,7 +321,7 @@ class InsertMixin:
                                 block_rect = document.documentLayout().blockBoundingRect(
                                     document.findBlock(fragment.position())
                                 )
-                                image = QImage(str(path))
+                                image = asset_codec.load_image(asset)
                                 width = float(image_fmt.width() or (image.width() if not image.isNull() else 120))
                                 height = float(image_fmt.height() or (image.height() if not image.isNull() else 80))
                                 width = max(24.0, width)

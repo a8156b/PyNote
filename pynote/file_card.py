@@ -8,6 +8,7 @@ from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import QMessageBox
 
 from .config import ASSET_DIR
+from . import asset_codec
 from .theme import UI_FONT
 
 DEFAULT_COLORS = {
@@ -130,7 +131,14 @@ def draw_file_card(
 
 
 def open_attachment(parent, data: dict) -> bool:
+    asset = str(data.get("asset") or "").strip()
     path = file_path(data)
+    if asset:
+        try:
+            path = asset_codec.materialize(Path(asset).name)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(parent, "无法打开附件", f"无法解密附件：\n{error}")
+            return False
     if not path or not path.is_file():
         QMessageBox.warning(
             parent,

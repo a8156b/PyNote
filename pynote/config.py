@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 
 APP_NAME = "PyNote"
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.6.1"
 ORG_NAME = "PyNote"
 
 # 分区颜色（接近 OneNote 的分区色）

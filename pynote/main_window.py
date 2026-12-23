@@ -1,6 +1,7 @@
 """主窗口：三栏布局、菜单、快捷键与全部业务逻辑。"""
 from __future__ import annotations
 
+import copy
 import os
 from datetime import datetime
 from pathlib import Path
@@ -22,7 +23,9 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
+    QLineEdit,
     QLineEdit,
     QMainWindow,
     QMenu,
@@ -36,6 +39,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .canvas_data import decode_json, encode_ink, encode_objects, normalize_ink, normalize_objects
 from .config import APP_NAME, APP_VERSION, DATA_DIR, DATA_DIR_FALLBACK, DATA_DIR_SOURCE, ICON_PATH
 from .commands import Command, CommandRegistry
 from .dialogs import (
@@ -56,11 +60,11 @@ from .pagelist import PagePane
 from .outline import OutlinePanel
 from .printing import show_print_preview
 from .recovery import RecoveryJournal
-from .renderer import PageRenderer, page_body_html
+from .renderer import page_body_html
 from .search_dialog import SearchDialog
 from .settings import AppSettings
 from .sidebar import Sidebar
-from .store import Store
+from .store import Store, StoreLockedError
 from .theme import DARK_THEME, LIGHT_THEME, Theme, ensure_arrow_assets
 from .todo_dashboard import TodoDashboardDialog
 from .trash_dialog import TrashDialog
@@ -315,6 +319,18 @@ class MainWindow(QMainWindow):
             Command("data.backup", "备份全部数据…", self.backup_all_data, icon="export"),
             Command("data.restore", "从备份恢复…", self.restore_all_data, icon="import"),
             Command("data.maintenance", "数据维护…", self.open_maintenance, icon="settings"),
+            Command(
+                "data.set_password",
+                "设置访问密码…",
+                self.set_access_password,
+                enabled_when=lambda: not self.store.password,
+            ),
+            Command(
+                "data.remove_password",
+                "移除访问密码…",
+                self.remove_access_password,
+                enabled_when=lambda: bool(self.store.password),
+            ),
             Command("app.about", "关于 PyNote", self.show_about, icon="info"),
             Command("app.quit", "退出", self.close),
             Command("editor.link", "插入链接", self.editor.insert_link, "Ctrl+K", "link", has_page),
@@ -497,7 +513,7 @@ class MainWindow(QMainWindow):
                     "objects": objects,
                 },
             )
-        except OSError:
+        except Exception:
             pass
 
     def check_recovery(self) -> None:
@@ -1150,6 +1166,21 @@ class MainWindow(QMainWindow):
         )
         if not path:
             return
+        backup_password = None
+        try:
+            manifest = self.store.backup_manifest(path)
+        except Exception as error:  # noqa: BLE001
+            show_message(self, "恢复失败", f"无法读取备份：\n{error}")
+            return
+        if manifest.get("encrypted") and not self.store.password:
+            backup_password, accepted = QInputDialog.getText(
+                self,
+                "解锁备份",
+                "这个备份已加密，请输入备份密码：",
+                QLineEdit.Password,
+            )
+            if not accepted:
+                return
         if not confirm(
             self,
             "恢复备份",
@@ -1161,7 +1192,7 @@ class MainWindow(QMainWindow):
         self.save_timer.stop()
         self._journal_timer.stop()
         try:
-            self.store.restore_backup(path)
+            self.store.restore_backup(path, password=backup_password)
         except Exception as error:  # noqa: BLE001
             show_message(self, "恢复失败", f"无法恢复备份：\n{error}")
             return
@@ -1185,6 +1216,62 @@ class MainWindow(QMainWindow):
             if page:
                 self.page_pane.update_page(page)
                 self._load_page(self.active_page_id, select=False, flush=False)
+
+    def set_access_password(self) -> None:
+        if self.store.password:
+            return
+        password, accepted = QInputDialog.getText(
+            self, "设置访问密码", "请输入访问密码（至少 4 位）：", QLineEdit.Password
+        )
+        if not accepted:
+            return
+        password = str(password or "")
+        if len(password) < 4:
+            show_message(self, "密码太短", "访问密码至少需要 4 个字符。")
+            return
+        repeated, accepted = QInputDialog.getText(
+            self, "确认访问密码", "请再次输入密码：", QLineEdit.Password
+        )
+        if not accepted:
+            return
+        if repeated != password:
+            show_message(self, "两次密码不一致", "请重新设置访问密码。")
+            return
+        if not confirm(
+            self,
+            "设置访问密码",
+            "设置后，数据库和图片/附件资源都会加密保存。",
+            "下次启动需要输入密码。密码无法找回，请务必自行备份并记住密码。",
+            "设置密码",
+        ):
+            return
+        self._flush_save()
+        try:
+            self.store.enable_encryption(password)
+        except Exception as error:  # noqa: BLE001
+            show_message(self, "加密失败", f"无法设置访问密码：\n{error}")
+            return
+        self.statusBar().showMessage("访问密码已设置，数据库与资源已加密", 5000)
+        show_message(self, "设置成功", "数据已加密。下次启动 PyNote 时需要输入访问密码。")
+
+    def remove_access_password(self) -> None:
+        if not self.store.password:
+            return
+        if not confirm(
+            self,
+            "移除访问密码",
+            "移除后，数据库和图片/附件资源将不再加密保存。",
+            "下次启动不需要输入密码。请确认当前电脑是安全的。",
+            "移除密码",
+        ):
+            return
+        self._flush_save()
+        try:
+            self.store.disable_encryption()
+        except Exception as error:  # noqa: BLE001
+            show_message(self, "移除失败", f"无法移除访问密码：\n{error}")
+            return
+        self.statusBar().showMessage("访问密码已移除", 5000)
 
     # ------------------------------------------------------------------ 对话框
     def open_search(self) -> None:
@@ -1294,6 +1381,8 @@ class MainWindow(QMainWindow):
         add("data.backup")
         add("data.restore")
         add("data.maintenance")
+        add("data.set_password")
+        add("data.remove_password")
         add("app.about")
         menu.addSeparator()
         add("app.quit")
@@ -1334,12 +1423,15 @@ class MainWindow(QMainWindow):
         position = self.editor.editor.textCursor().position()
         document = QTextDocument()
         document.setDefaultFont(self.editor._body_font())
+        canvas_width = max(1, self.editor.editor.viewport().width())
+        document.setTextWidth(canvas_width)
         document.setHtml(self.editor.editor.toHtml())
         if position <= 0 or position >= document.characterCount() - 1:
             show_message(self, "无法拆分", "请把光标放在页面中间需要拆分的位置。")
             return
         cutter = QTextCursor(document)
         cutter.setPosition(position)
+        split_y = float(document.documentLayout().blockBoundingRect(cutter.block()).top())
         cutter.movePosition(QTextCursor.End, QTextCursor.KeepAnchor)
         fragment = cutter.selection()
         second = QTextDocument()
@@ -1366,6 +1458,47 @@ class MainWindow(QMainWindow):
             html=first_html,
             text=first_text,
         )
+        ink_data, _ = normalize_ink(decode_json(page.get("ink"), {}))
+        objects_data, _ = normalize_objects(decode_json(page.get("objects"), {}))
+        first_strokes: list[dict] = []
+        second_strokes: list[dict] = []
+        for stroke in ink_data.get("strokes", []):
+            points = stroke.get("points", [])
+            first_y = float(points[0][1]) if points and isinstance(points[0], list) and len(points[0]) >= 2 else 0.0
+            if first_y >= split_y:
+                shifted = copy.deepcopy(stroke)
+                for point in shifted.get("points", []):
+                    if isinstance(point, list) and len(point) >= 2:
+                        point[1] = max(0.0, float(point[1]) - split_y)
+                second_strokes.append(shifted)
+            else:
+                first_strokes.append(copy.deepcopy(stroke))
+        first_objects: list[dict] = []
+        second_objects: list[dict] = []
+        for item in objects_data.get("items", []):
+            center_y = float(item.get("y", 0)) + float(item.get("h", 0)) / 2
+            if center_y >= split_y:
+                shifted_item = copy.deepcopy(item)
+                shifted_item["y"] = max(0.0, float(shifted_item.get("y", 0)) - split_y)
+                second_objects.append(shifted_item)
+            else:
+                first_objects.append(copy.deepcopy(item))
+        old_ink_height = max(float(ink_data.get("height", 0) or 0), split_y, 120.0)
+        first_ink = encode_ink(canvas_width, max(split_y, 120.0), first_strokes)
+        second_ink = encode_ink(canvas_width, max(old_ink_height - split_y, 120.0), second_strokes)
+        first_objects_json = encode_objects(canvas_width, first_objects)
+        second_objects_json = encode_objects(canvas_width, second_objects)
+        self.store.update_page(
+            self.active_page_id,
+            ink=first_ink,
+            objects=first_objects_json,
+        )
+        self.store.update_page(
+            new_page_id,
+            ink=second_ink,
+            objects=second_objects_json,
+            record_history=False,
+        )
         self.save_timer.stop()
         self._dirty = False
         self.refresh(page_id=self.active_page_id)
@@ -1389,13 +1522,6 @@ class MainWindow(QMainWindow):
         next_page = self.store.get_page(int(pages[current_index + 1]["id"]))
         if not next_page:
             return
-        if PageRenderer(next_page).has_canvas:
-            show_message(
-                self,
-                "无法合并",
-                "下一页包含手绘或浮动对象，暂时只能合并纯文字页面。",
-            )
-            return
         next_title = next_page.get("title") or "无标题页面"
         if not confirm(
             self,
@@ -1407,16 +1533,44 @@ class MainWindow(QMainWindow):
             return
         document = QTextDocument()
         document.setDefaultFont(self.editor._body_font())
+        canvas_width = max(1, self.editor.editor.viewport().width())
+        document.setTextWidth(canvas_width)
         document.setHtml(page.get("html") or "")
+        document.documentLayout().documentSize()
+        offset = float(document.size().height()) + 42.0
         cursor = QTextCursor(document)
         cursor.movePosition(QTextCursor.End)
         if not document.isEmpty():
             cursor.insertHtml("<hr>")
         cursor.insertHtml(page_body_html(next_page))
+        ink_current, _ = normalize_ink(decode_json(page.get("ink"), {}))
+        ink_next, _ = normalize_ink(decode_json(next_page.get("ink"), {}))
+        merged_strokes = [copy.deepcopy(stroke) for stroke in ink_current.get("strokes", [])]
+        for stroke in ink_next.get("strokes", []):
+            shifted = copy.deepcopy(stroke)
+            for point in shifted.get("points", []):
+                if isinstance(point, list) and len(point) >= 2:
+                    point[1] = float(point[1]) + offset
+            merged_strokes.append(shifted)
+        objects_current, _ = normalize_objects(decode_json(page.get("objects"), {}))
+        objects_next, _ = normalize_objects(decode_json(next_page.get("objects"), {}))
+        merged_items = [copy.deepcopy(item) for item in objects_current.get("items", [])]
+        for item in objects_next.get("items", []):
+            shifted_item = copy.deepcopy(item)
+            shifted_item["y"] = float(shifted_item.get("y", 0)) + offset
+            merged_items.append(shifted_item)
+        merged_ink = encode_ink(
+            max(canvas_width, float(ink_current.get("width", 0) or 0), float(ink_next.get("width", 0) or 0)),
+            max(float(ink_current.get("height", 0) or 0), offset + float(ink_next.get("height", 0) or 0)),
+            merged_strokes,
+        )
+        merged_objects = encode_objects(canvas_width, merged_items)
         self.store.update_page(
             self.active_page_id,
             html=document.toHtml(),
             text=document.toPlainText(),
+            ink=merged_ink,
+            objects=merged_objects,
         )
         self.store.soft_delete_page(int(next_page["id"]))
         self.save_timer.stop()

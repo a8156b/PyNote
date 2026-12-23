@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import base64
+import math
 import re
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QBuffer, QIODevice, QMarginsF, QRectF
+from PySide6.QtCore import QBuffer, QIODevice, QMarginsF, QRectF, QSizeF
 from PySide6.QtGui import (
     QFont,
     QImage,
@@ -22,7 +23,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QWidget
 
-from .config import ASSET_DIR
+from . import asset_codec
 from .renderer import PageRenderer, page_body_html, render_page_image
 from .theme import MONO_FONT, UI_FONT
 from .todo_shapes import parse_todo_line
@@ -32,11 +33,11 @@ _IMG_SRC_RE = re.compile(r'src="asset:([^"]+)"')
 
 
 def _asset_data_uri(name: str) -> str | None:
-    path = ASSET_DIR / name
-    if not path.exists():
+    try:
+        data = asset_codec.read_bytes(asset_codec.ASSET_DIR / name)
+    except (OSError, ValueError):
         return None
-    data = base64.b64encode(path.read_bytes()).decode("ascii")
-    return f"data:image/png;base64,{data}"
+    return f"data:image/png;base64,{base64.b64encode(data).decode('ascii')}"
 
 
 def _image_data_uri(image: QImage) -> str:
@@ -320,31 +321,64 @@ def export_markdown(page: dict, path: str | Path) -> None:
 
 # ---------------------------------------------------------------------- PDF
 def _export_canvas_pdf(page: dict, path: str | Path) -> None:
-    image = render_page_image(page)
+    renderer = PageRenderer(page)
     writer = QPdfWriter(str(path))
     writer.setPageSize(QPageSize(QPageSize.A4))
     writer.setPageMargins(QMarginsF(15, 15, 15, 15), QPageLayout.Millimeter)
     writer.setResolution(110)
     writer.setTitle(page.get("title") or "PyNote 页面")
-    painter = QPainter(writer)
     page_rect = writer.pageLayout().paintRectPixels(writer.resolution())
-    scale = page_rect.width() / max(1, image.width())
-    source_height = max(1, int(page_rect.height() / scale))
-    y = 0
-    first = True
-    while y < image.height():
-        if not first:
+    device_scale = writer.resolution() / 96.0
+    unit_width = page_rect.width() / device_scale
+    unit_height = page_rect.height() / device_scale
+
+    doc = renderer.text_document(document_margin=0, export_header=True)
+    doc.setPageSize(QSizeF(unit_width, unit_height))
+    doc.documentLayout().documentSize()
+    header_height = renderer.header_height()
+    overlay_content_height = max(
+        1.0,
+        renderer._ink_height,
+        max(
+            (float(item.get("y", 0)) + float(item.get("h", 0)) for item in renderer._items),
+            default=1.0,
+        ),
+    )
+    overlay_total_height = header_height + overlay_content_height
+    page_count = max(
+        doc.pageCount(),
+        int(math.ceil(overlay_total_height / max(1.0, unit_height))),
+        1,
+    )
+    overlay = renderer.render_overlay(top_offset=header_height, height=overlay_content_height, scale=2)
+
+    painter = QPainter(writer)
+    for index in range(page_count):
+        if index:
             writer.newPage()
-        chunk = min(source_height, image.height() - y)
-        target = QRectF(
-            page_rect.x(),
-            page_rect.y(),
-            page_rect.width(),
-            chunk * scale,
-        )
-        painter.drawImage(target, image, QRectF(0, y, image.width(), chunk))
-        y += chunk
-        first = False
+        painter.save()
+        painter.translate(page_rect.x(), page_rect.y())
+        painter.scale(device_scale, device_scale)
+        painter.setClipRect(QRectF(0, 0, unit_width, unit_height))
+        painter.translate(0, -index * unit_height)
+        doc.drawContents(painter, QRectF(0, index * unit_height, unit_width, unit_height))
+        painter.restore()
+
+        overlay_top = index * unit_height
+        source_top = overlay_top * 2.0
+        if source_top < overlay.height():
+            source_height = min(unit_height * 2.0, overlay.height() - source_top)
+            if source_height > 0:
+                painter.save()
+                painter.translate(page_rect.x(), page_rect.y())
+                painter.scale(device_scale, device_scale)
+                painter.setClipRect(QRectF(0, 0, unit_width, unit_height))
+                painter.drawImage(
+                    QRectF(0, 0, unit_width, source_height / 2.0),
+                    overlay,
+                    QRectF(0, source_top, overlay.width(), source_height),
+                )
+                painter.restore()
     painter.end()
 
 

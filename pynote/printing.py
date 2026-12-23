@@ -1,18 +1,45 @@
 """打印入口：通过共享 PageRenderer 输出当前页面。"""
 from __future__ import annotations
 
-from PySide6.QtCore import QMarginsF, QRectF
+from PySide6.QtCore import QMarginsF, QRectF, QSizeF
 from PySide6.QtGui import QPageLayout, QPageSize, QPainter
 from PySide6.QtPrintSupport import QPrinter, QPrintPreviewDialog
 
 from .renderer import PageRenderer
 
 
+def _paint_text_pages(printer: QPrinter, renderer: PageRenderer, scale_percent: int) -> None:
+    """逐页绘制文本文档，使缩放同时作用于正文、表格和段内图片。"""
+    factor = max(50, min(150, int(scale_percent))) / 100.0
+    page_rect = printer.pageLayout().paintRectPixels(printer.resolution())
+    device_scale = printer.resolution() / 96.0
+    unit_width = page_rect.width() / device_scale
+    unit_height = page_rect.height() / device_scale
+    doc = renderer.text_document(document_margin=10, export_header=True)
+    doc.setPageSize(QSizeF(unit_width / factor, unit_height / factor))
+    doc.documentLayout().documentSize()
+    painter = QPainter(printer)
+    for index in range(doc.pageCount()):
+        if index:
+            printer.newPage()
+        painter.save()
+        painter.translate(page_rect.x(), page_rect.y())
+        painter.scale(device_scale * factor, device_scale * factor)
+        painter.setClipRect(QRectF(0, 0, unit_width / factor, unit_height / factor))
+        painter.translate(0, -index * unit_height / factor)
+        doc.drawContents(
+            painter,
+            QRectF(0, index * unit_height / factor, unit_width / factor, unit_height / factor),
+        )
+        painter.restore()
+    painter.end()
+
+
 def paint_page(printer: QPrinter, page: dict, scale_percent: int = 100) -> None:
     """把一页渲染到打印机（也用于打印预览）。"""
     renderer = PageRenderer(page)
     if not renderer.has_canvas:
-        renderer.text_document(document_margin=10, export_header=True).print_(printer)
+        _paint_text_pages(printer, renderer, int(scale_percent))
         return
 
     image = renderer.render_image(scale=2)

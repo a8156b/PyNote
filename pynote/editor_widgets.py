@@ -14,7 +14,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QApplication, QFrame, QTextEdit, QToolButton, QWidget
 
-from .config import ASSET_DIR
+from . import asset_codec
 from .editor_constants import BODY_PT
 from .theme import UI_FONT
 from .todo_shapes import marker_info, parse_todo_line, toggle_marker
@@ -54,12 +54,10 @@ class NoteTextEdit(QTextEdit):
     def loadResource(self, resource_type: int, url: QUrl):  # noqa: N802
         if url.scheme() == "asset":
             name = url.path().lstrip("/")
-            path = ASSET_DIR / name
-            if path.exists():
-                if resource_type == QTextDocument.ResourceType.ImageResource:
-                    image = QImage(str(path))
-                    if not image.isNull():
-                        return image
+            if resource_type == QTextDocument.ResourceType.ImageResource:
+                image = asset_codec.load_image(name)
+                if not image.isNull():
+                    return image
                 return str(path)
         return super().loadResource(resource_type, url)
 
