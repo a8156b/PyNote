@@ -51,6 +51,7 @@ from .dialogs import (
     confirm,
     show_message,
 )
+from .document_import import import_document
 from .editor import NoteEditor
 from .exporter import export_page
 from .icons import Icons
@@ -68,7 +69,7 @@ from .store import Store, StoreLockedError
 from .theme import DARK_THEME, LIGHT_THEME, Theme, ensure_arrow_assets
 from .todo_dashboard import TodoDashboardDialog
 from .trash_dialog import TrashDialog
-from .utils import escape_html, parse_dt, safe_filename, text_to_html, word_count
+from .utils import escape_html, parse_dt, safe_filename, word_count
 
 
 class SearchField(QLineEdit):
@@ -315,6 +316,9 @@ class MainWindow(QMainWindow):
             Command("ink.toggle", "开启 / 关闭绘图层", self.editor.toggle_ink_mode, "Ctrl+Shift+D", "pen", has_page),
             Command("trash.open", "回收站…", self.open_trash, icon="trash"),
             Command("file.import", "导入文件…", self.import_file, icon="import"),
+            Command("file.export_section", "导出当前分区…", self.export_current_section, icon="export"),
+            Command("file.export_notebook", "导出当前笔记本…", self.export_current_notebook, icon="export"),
+            Command("file.share", "导出只读 HTML 分享包…", self.export_share_package, icon="export"),
             Command("data.folder", "打开数据文件夹", self.open_data_folder, icon="folder"),
             Command("data.backup", "备份全部数据…", self.backup_all_data, icon="export"),
             Command("data.restore", "从备份恢复…", self.restore_all_data, icon="import"),
@@ -1034,6 +1038,79 @@ class MainWindow(QMainWindow):
             self.refresh()
         self.statusBar().showMessage(f"已删除 {len(ids)} 个页面，可在回收站恢复", 5000)
 
+    def _choose_export_format(self) -> str | None:
+        label, accepted = QInputDialog.getItem(
+            self,
+            "选择导出格式",
+            "导出格式：",
+            ["HTML", "Markdown", "PDF", "Word DOCX"],
+            0,
+            False,
+        )
+        if not accepted:
+            return None
+        return {"HTML": "html", "Markdown": "md", "PDF": "pdf", "Word DOCX": "docx"}.get(label)
+
+    def export_current_section(self) -> None:
+        if self.active_section_id is None:
+            return
+        kind = self._choose_export_format()
+        if kind is None:
+            return
+        ids = [page["id"] for page in self.store.list_pages(self.active_section_id)]
+        self.batch_export_pages(ids, kind)
+
+    def export_current_notebook(self) -> None:
+        if self.active_notebook_id is None:
+            return
+        kind = self._choose_export_format()
+        if kind is None:
+            return
+        ids: list[int] = []
+        for section in self.store.list_sections(self.active_notebook_id):
+            ids.extend(page["id"] for page in self.store.list_pages(section["id"]))
+        self.batch_export_pages(ids, kind)
+
+    def export_share_package(self) -> None:
+        if self.active_notebook_id is None:
+            return
+        scopes = ["当前页面", "当前分区", "当前笔记本"]
+        scope, accepted = QInputDialog.getItem(
+            self, "只读 HTML 分享包", "导出范围：", scopes, 0, False
+        )
+        if not accepted:
+            return
+        pages: list[dict] = []
+        if scope == "当前页面" and self.active_page_id is not None:
+            self._flush_save()
+            page = self.store.get_page(self.active_page_id)
+            if page:
+                pages = [page]
+        elif scope == "当前分区" and self.active_section_id is not None:
+            pages = self.store.list_pages(self.active_section_id)
+        else:
+            for section in self.store.list_sections(self.active_notebook_id):
+                pages.extend(self.store.list_pages(section["id"]))
+        if not pages:
+            show_message(self, "无法导出", "当前范围没有页面。")
+            return
+        default = str(Path.home() / f"PyNote-{datetime.now():%Y%m%d}.zip")
+        target, _ = QFileDialog.getSaveFileName(
+            self, "保存只读 HTML 分享包", default, "Zip 分享包 (*.zip)"
+        )
+        if not target:
+            return
+        if not target.lower().endswith(".zip"):
+            target += ".zip"
+        try:
+            from .share_export import export_share_zip
+
+            count = export_share_zip(pages, target, f"PyNote 分享 · {scope}")
+        except Exception as error:  # noqa: BLE001
+            QMessageBox.critical(self, "导出失败", f"无法生成分享包：\n{error}")
+            return
+        self.statusBar().showMessage(f"已导出只读分享包：{count} 页", 5000)
+
     def batch_export_pages(self, page_ids: list, kind: str) -> None:
         ids = [int(page_id) for page_id in page_ids]
         if not ids:
@@ -1043,7 +1120,7 @@ class MainWindow(QMainWindow):
         directory = QFileDialog.getExistingDirectory(self, "选择导出文件夹", str(Path.home()))
         if not directory:
             return
-        suffix = {"html": ".html", "md": ".md", "pdf": ".pdf"}.get(kind, ".html")
+        suffix = {"html": ".html", "md": ".md", "pdf": ".pdf", "docx": ".docx"}.get(kind, ".html")
         progress = QProgressDialog("正在导出页面…", "取消", 0, len(ids), self)
         progress.setWindowTitle("批量导出")
         progress.setWindowModality(Qt.WindowModal)
@@ -1086,7 +1163,7 @@ class MainWindow(QMainWindow):
             self,
             "导出页面",
             default,
-            "网页 (*.html);;Markdown (*.md);;PDF (*.pdf)",
+            "网页 (*.html);;Markdown (*.md);;PDF (*.pdf);;Word DOCX (*.docx)",
         )
         if not path:
             return
@@ -1095,6 +1172,8 @@ class MainWindow(QMainWindow):
                 path += ".md"
             elif "PDF" in selected:
                 path += ".pdf"
+            elif "DOCX" in selected:
+                path += ".docx"
             else:
                 path += ".html"
         try:
@@ -1112,27 +1191,26 @@ class MainWindow(QMainWindow):
             self,
             "导入文件",
             "",
-            "文本与网页 (*.txt *.md *.markdown *.html *.htm);;所有文件 (*.*)",
+            "可导入文件 (*.txt *.md *.markdown *.html *.htm *.docx *.pdf);;所有文件 (*.*)",
         )
         if not path:
             return
         try:
-            content = Path(path).read_text(encoding="utf-8", errors="replace")
-        except OSError as error:
+            imported = import_document(path)
+        except Exception as error:  # noqa: BLE001
             QMessageBox.critical(self, "导入失败", f"无法读取文件：\n{error}")
             return
-        title = Path(path).stem
-        if Path(path).suffix.lower() in (".html", ".htm"):
-            html = content
-            from .utils import html_to_text
-
-            text = html_to_text(content)
-        else:
-            html = text_to_html(content)
-            text = content
-        page_id = self.store.create_page(self.active_section_id, title, html, text)
+        page_id = self.store.create_page(
+            self.active_section_id, imported.title, imported.html, imported.text
+        )
+        if imported.objects:
+            self.store.update_page(
+                page_id,
+                objects=encode_objects(imported.canvas_width, imported.objects),
+                record_history=False,
+            )
         self.refresh(page_id=page_id)
-        self.statusBar().showMessage(f"已导入「{title}」", 4000)
+        self.statusBar().showMessage(f"已导入「{imported.title}」", 4000)
 
     def open_data_folder(self) -> None:
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(DATA_DIR)))
@@ -1369,6 +1447,11 @@ class MainWindow(QMainWindow):
         add("trash.open")
         menu.addSeparator()
         add("file.import")
+        if self.active_section_id is not None:
+            add("file.export_section")
+        if self.active_notebook_id is not None:
+            add("file.export_notebook")
+            add("file.share")
         if self.active_page_id:
             add("ink.toggle")
             add("page.export")

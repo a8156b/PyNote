@@ -331,7 +331,7 @@ class PagePane(QWidget):
             menu.addAction("批量添加标签…", lambda: self.batchAddTagsRequested.emit(ids))
             menu.addAction("批量移除标签…", lambda: self.batchRemoveTagsRequested.emit(ids))
             export_menu = menu.addMenu(self.icons.icon("export", 16), "批量导出")
-            for label, kind in (("HTML", "html"), ("Markdown", "md"), ("PDF", "pdf")):
+            for label, kind in (("HTML", "html"), ("Markdown", "md"), ("PDF", "pdf"), ("Word DOCX", "docx")):
                 action = export_menu.addAction(label)
                 action.triggered.connect(lambda _=False, k=kind: self.batchExportRequested.emit(ids, k))
             menu.addSeparator()

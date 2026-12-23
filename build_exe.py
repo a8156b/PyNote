@@ -48,8 +48,6 @@ EXCLUDES = [
     "PySide6.QtMultimedia",
     "PySide6.QtMultimediaWidgets",
     "PySide6.QtNfc",
-    "PySide6.QtPdf",
-    "PySide6.QtPdfWidgets",
     "PySide6.QtPositioning",
     "PySide6.QtQml",
     "PySide6.QtQuick",
@@ -187,12 +185,11 @@ def build_launcher(payload: Path) -> Path:
 
 
 def write_release_readme() -> None:
-    text = """PyNote 1.6.1 使用方式
+    text = """PyNote 1.7.0 使用方式
 ================
 
-这一版补齐 1.4/1.5 收尾项：图片多选、墨迹套索选择移动、
-matplotlib LaTeX 公式、页面拆分合并保留画布、可选文字 PDF、
-文本文档打印缩放，以及数据库与资源访问密码加密。
+这一版完成 1.6：HTML/Markdown/DOCX/PDF 导入，DOCX 导出，
+整分区/整笔记本批量导出，以及只读 HTML 分享包。
 
 方式一（推荐日常使用）：便携版
   解压 PyNote-Portable.zip，双击 PyNote\\PyNote.exe。

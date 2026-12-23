@@ -408,5 +408,10 @@ def export_page(page: dict, path: str | Path) -> str:
     if suffix == ".pdf":
         export_pdf(page, path)
         return "PDF"
+    if suffix == ".docx":
+        from .docx_io import export_docx
+
+        export_docx(page, path)
+        return "DOCX"
     export_html(page, path)
     return "HTML"
