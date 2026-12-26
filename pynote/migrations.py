@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 
 @dataclass(frozen=True)
@@ -300,6 +300,27 @@ def _m009_page_history(conn: sqlite3.Connection) -> None:
     )
 
 
+def _m010_templates_canvas_and_search_filters(conn: sqlite3.Connection) -> None:
+    template_columns = _columns(conn, "templates")
+    if "ink" not in template_columns:
+        conn.execute("ALTER TABLE templates ADD COLUMN ink TEXT NOT NULL DEFAULT '{}'")
+    if "objects" not in template_columns:
+        conn.execute("ALTER TABLE templates ADD COLUMN objects TEXT NOT NULL DEFAULT '{}'")
+    search_columns = _columns(conn, "searches")
+    if "notebook_id" not in search_columns:
+        conn.execute("ALTER TABLE searches ADD COLUMN notebook_id INTEGER")
+    if "section_id" not in search_columns:
+        conn.execute("ALTER TABLE searches ADD COLUMN section_id INTEGER")
+    if "days" not in search_columns:
+        conn.execute("ALTER TABLE searches ADD COLUMN days INTEGER")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_pages_active_updated ON pages(deleted, updated_at DESC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_pages_active_section ON pages(deleted, section_id, updated_at DESC)"
+    )
+
+
 MIGRATIONS = (
     Migration(1, "基础表", _m001_base),
     Migration(2, "画布字段", _m002_canvas_columns),
@@ -310,6 +331,7 @@ MIGRATIONS = (
     Migration(7, "修复标签全文索引", _m007_repair_fts_tag_trigger),
     Migration(8, "保存搜索与最近搜索", _m008_saved_searches),
     Migration(9, "页面历史版本", _m009_page_history),
+    Migration(10, "模板画布与搜索筛选", _m010_templates_canvas_and_search_filters),
 )
 
 

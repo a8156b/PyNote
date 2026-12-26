@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import os
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from PySide6.QtGui import (
     QDesktopServices,
     QFont,
     QIcon,
+    QImage,
     QPalette,
     QTextCursor,
     QTextDocument,
@@ -40,6 +42,7 @@ from PySide6.QtWidgets import (
 )
 
 from .canvas_data import decode_json, encode_ink, encode_objects, normalize_ink, normalize_objects
+from . import asset_codec
 from .config import APP_NAME, APP_VERSION, DATA_DIR, DATA_DIR_FALLBACK, DATA_DIR_SOURCE, ICON_PATH
 from .commands import Command, CommandRegistry
 from .dialogs import (
@@ -69,7 +72,7 @@ from .store import Store, StoreLockedError
 from .theme import DARK_THEME, LIGHT_THEME, Theme, ensure_arrow_assets
 from .todo_dashboard import TodoDashboardDialog
 from .trash_dialog import TrashDialog
-from .utils import escape_html, parse_dt, safe_filename, word_count
+from .utils import escape_html, parse_dt, safe_filename, text_to_html, word_count
 
 
 class SearchField(QLineEdit):
@@ -295,6 +298,7 @@ class MainWindow(QMainWindow):
             Command("section.new", "新建分区", self.new_section, "Ctrl+Shift+N", "plus"),
             Command("page.new", "新建页面", self.new_page, "Ctrl+N", "page"),
             Command("template.new", "从模板新建页面…", self.new_page_from_template, "Ctrl+Shift+M", "calendar"),
+            Command("template.save", "保存当前页为模板…", self.save_current_page_as_template, enabled_when=has_page),
             Command("file.save", "立即保存", self._manual_save, "Ctrl+S", "check"),
             Command("search.open", "搜索全部笔记…", self.open_search, "Ctrl+E", "search"),
             Command("todo.dashboard", "全局待办…", self.open_todos, "Ctrl+Shift+L", "checklist"),
@@ -316,6 +320,7 @@ class MainWindow(QMainWindow):
             Command("ink.toggle", "开启 / 关闭绘图层", self.editor.toggle_ink_mode, "Ctrl+Shift+D", "pen", has_page),
             Command("trash.open", "回收站…", self.open_trash, icon="trash"),
             Command("file.import", "导入文件…", self.import_file, icon="import"),
+            Command("file.ocr", "OCR 识别图片/PDF…", self.ocr_recognize_file, icon="search"),
             Command("file.export_section", "导出当前分区…", self.export_current_section, icon="export"),
             Command("file.export_notebook", "导出当前笔记本…", self.export_current_notebook, icon="export"),
             Command("file.share", "导出只读 HTML 分享包…", self.export_share_package, icon="export"),
@@ -678,6 +683,44 @@ class MainWindow(QMainWindow):
         self.refresh(page_id=page_id)
         self.editor.focus_body()
         self.statusBar().showMessage("已从模板创建页面", 3000)
+
+    def save_current_page_as_template(self) -> None:
+        if self.active_page_id is None:
+            return
+        self._flush_save()
+        page = self.store.get_page(self.active_page_id)
+        if not page:
+            return
+        default_name = page.get("title") or "我的模板"
+        name = ask_text(
+            self,
+            "保存当前页为模板",
+            "模板名称：",
+            default_name[:60],
+            "例如：项目周报",
+            "下一步",
+        )
+        if name is None:
+            return
+        name = " ".join(name.split())[:60].strip()
+        if not name:
+            show_message(self, "无法保存", "模板名称不能为空。")
+            return
+        existing = {str(item.get("name") or "").casefold() for item in self.store.list_templates()}
+        original_name = name
+        counter = 2
+        while name.casefold() in existing:
+            name = f"{original_name} ({counter})"
+            counter += 1
+        self.store.create_template(
+            name,
+            f"来自页面「{page.get('title') or '无标题页面'}」",
+            page.get("html") or "",
+            page.get("title") or name,
+            ink=page.get("ink") or "{}",
+            objects=page.get("objects") or "{}",
+        )
+        self.statusBar().showMessage(f"已保存模板「{name}」", 4000)
 
     # ------------------------------------------------------------------ 标签
     def edit_tags(self) -> None:
@@ -1212,6 +1255,119 @@ class MainWindow(QMainWindow):
         self.refresh(page_id=page_id)
         self.statusBar().showMessage(f"已导入「{imported.title}」", 4000)
 
+    def _ocr_image_page(self, path: Path, section_id: int) -> int:
+        from . import ocr
+
+        image = QImage(str(path))
+        if image.isNull():
+            raise ValueError("无法读取图片")
+        text = ocr.recognize_qimage(image)
+        suffix = path.suffix.lower() if path.suffix else ".png"
+        asset_name = f"{uuid.uuid4().hex}{suffix}"
+        asset_codec.copy_file(path, asset_name)
+        width = 520
+        height = max(1, round(width * image.height() / max(1, image.width())))
+        html = text_to_html(text or "（未识别到文字）")
+        html += f'<p><img src="asset:{asset_name}" width="{width}" height="{height}" /></p>'
+        return self.store.create_page(
+            section_id,
+            f"{path.stem} · OCR",
+            html,
+            text or "（未识别到文字）",
+        )
+
+    def _ocr_pdf_pages(self, path: Path, section_id: int) -> list[int]:
+        from . import ocr
+
+        progress = QProgressDialog("正在识别 PDF 文字…", "取消", 0, 0, self)
+        progress.setWindowTitle("OCR 识别")
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.setValue(0)
+        QApplication.processEvents()
+
+        def update_progress(index: int, total: int) -> bool:
+            progress.setMaximum(total)
+            progress.setValue(index)
+            QApplication.processEvents()
+            return not progress.wasCanceled()
+
+        pages = ocr.recognize_pdf(path, update_progress)
+        progress.close()
+        if not pages:
+            return []
+        pdf_asset = f"{uuid.uuid4().hex}.pdf"
+        asset_codec.copy_file(path, pdf_asset)
+        page_ids: list[int] = []
+        first_page_number = pages[0][0]
+        for page_number, image, text in pages:
+            preview_name = f"{uuid.uuid4().hex}.png"
+            if not asset_codec.save_image(preview_name, image):
+                continue
+            width = 520
+            height = max(1, round(width * image.height() / max(1, image.width())))
+            html = text_to_html(text or "（未识别到文字）")
+            html += f'<p><img src="asset:{preview_name}" width="{width}" height="{height}" /></p>'
+            page_id = self.store.create_page(
+                section_id,
+                f"{path.stem} · 第 {page_number} 页",
+                html,
+                text or "（未识别到文字）",
+            )
+            if page_number == first_page_number:
+                file_item = {
+                    "id": uuid.uuid4().hex,
+                    "type": "file",
+                    "name": path.name,
+                    "asset": pdf_asset,
+                    "path": "",
+                    "size": path.stat().st_size,
+                    "ext": "pdf",
+                    "x": 20,
+                    "y": 600,
+                    "w": 310,
+                    "h": 76,
+                }
+                self.store.update_page(
+                    page_id,
+                    objects=encode_objects(520, [file_item]),
+                    record_history=False,
+                )
+            page_ids.append(page_id)
+        return page_ids
+
+    def ocr_recognize_file(self) -> None:
+        if self.active_section_id is None:
+            self.new_section()
+            if self.active_section_id is None:
+                return
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "OCR 识别图片或 PDF",
+            "",
+            "图片与 PDF (*.png *.jpg *.jpeg *.bmp *.webp *.tif *.tiff *.pdf);;所有文件 (*.*)",
+        )
+        if not path:
+            return
+        source = Path(path)
+        section_id = self.active_section_id
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            if source.suffix.lower() == ".pdf":
+                page_ids = self._ocr_pdf_pages(source, section_id)
+            else:
+                page_ids = [self._ocr_image_page(source, section_id)]
+        except Exception as error:  # noqa: BLE001
+            QApplication.restoreOverrideCursor()
+            QApplication.processEvents()
+            show_message(self, "OCR 失败", f"无法完成文字识别：\n{error}")
+            return
+        else:
+            QApplication.restoreOverrideCursor()
+        if page_ids:
+            self.refresh(page_id=page_ids[0])
+            self.statusBar().showMessage(f"OCR 已生成 {len(page_ids)} 个页面", 5000)
+
     def open_data_folder(self) -> None:
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(DATA_DIR)))
 
@@ -1439,6 +1595,8 @@ class MainWindow(QMainWindow):
         add("section.new")
         add("page.new")
         add("template.new")
+        if self.active_page_id:
+            add("template.save")
         menu.addSeparator()
         add("search.open")
         add("todo.dashboard")
@@ -1447,6 +1605,7 @@ class MainWindow(QMainWindow):
         add("trash.open")
         menu.addSeparator()
         add("file.import")
+        add("file.ocr")
         if self.active_section_id is not None:
             add("file.export_section")
         if self.active_notebook_id is not None:

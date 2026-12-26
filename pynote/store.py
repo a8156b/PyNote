@@ -12,7 +12,7 @@ import re
 import sqlite3
 import tempfile
 import zipfile
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Iterable
 
@@ -88,6 +88,11 @@ class Store:
             self.conn.execute("PRAGMA foreign_keys = ON")
             self.conn.execute("PRAGMA journal_mode = WAL")
         try:
+            self.conn.execute("PRAGMA cache_size = -20000")
+            self.conn.execute("PRAGMA temp_store = MEMORY")
+        except Exception:
+            pass
+        try:
             self.migrated_from = migrate(self.conn, self.db_path, self.backup_dir)
         except Exception:
             self.conn.close()
@@ -127,6 +132,11 @@ class Store:
                 raise StoreLockedError("访问密码错误") from error
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA journal_mode = WAL")
+        try:
+            conn.execute("PRAGMA cache_size = -20000")
+            conn.execute("PRAGMA temp_store = MEMORY")
+        except Exception:
+            pass
         return conn
 
     def _new_backup_connection(self, path: Path):
@@ -633,6 +643,7 @@ class Store:
         notebook_id: int | None,
         section_id: int | None,
         tag_id: int | None,
+        days: int | None = None,
     ) -> tuple[str, list]:
         clauses: list[str] = ["p.deleted = 0"]
         args: list = []
@@ -647,6 +658,10 @@ class Store:
                 "EXISTS (SELECT 1 FROM page_tags fpt WHERE fpt.page_id = p.id AND fpt.tag_id = ?)"
             )
             args.append(tag_id)
+        if days is not None and int(days) > 0:
+            cutoff = (datetime.now() - timedelta(days=int(days))).strftime("%Y-%m-%dT%H:%M:%S")
+            clauses.append("p.updated_at >= ?")
+            args.append(cutoff)
         return " AND ".join(clauses), args
 
     def _search_like(
@@ -656,10 +671,11 @@ class Store:
         notebook_id: int | None,
         section_id: int | None,
         tag_id: int | None,
+        days: int | None = None,
     ) -> list[dict]:
         escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         like = f"%{escaped}%"
-        where, args = self._search_filters(notebook_id, section_id, tag_id)
+        where, args = self._search_filters(notebook_id, section_id, tag_id, days)
         return self._all(
             f"""SELECT p.id, p.title, p.text, p.updated_at, p.section_id, p.created_at, p.pinned,
                        s.name AS section_name, s.color AS section_color,
@@ -684,6 +700,7 @@ class Store:
         notebook_id: int | None = None,
         section_id: int | None = None,
         tag_id: int | None = None,
+        days: int | None = None,
     ) -> list[dict]:
         """标题、正文、标签的全文搜索。
 
@@ -692,13 +709,13 @@ class Store:
         """
         query = (query or "").strip()
         if not query:
-            if tag_id is not None:
-                return self.list_pages_by_tag(tag_id)[:limit]
+            if any(value is not None for value in (tag_id, notebook_id, section_id, days)):
+                return self._search_like("", limit, notebook_id, section_id, tag_id, days)
             return []
 
         merged: dict[int, dict] = {}
         if self._fts_available:
-            where, args = self._search_filters(notebook_id, section_id, tag_id)
+            where, args = self._search_filters(notebook_id, section_id, tag_id, days)
             try:
                 rows = self._all(
                     f"""SELECT p.id, p.title, p.text, p.updated_at, p.section_id, p.created_at, p.pinned,
@@ -719,7 +736,7 @@ class Store:
             for row in rows:
                 merged[int(row["id"])] = row
 
-        for row in self._search_like(query, limit, notebook_id, section_id, tag_id):
+        for row in self._search_like(query, limit, notebook_id, section_id, tag_id, days):
             merged.setdefault(int(row["id"]), row)
 
         needle = query.casefold()
@@ -744,55 +761,88 @@ class Store:
 
     # ---------------------------------------------------------- 保存的搜索
     @staticmethod
-    def _search_key(query: str, tag_id: int | None) -> tuple[str, int | None]:
-        return (query or "").strip(), int(tag_id) if tag_id is not None else None
+    def _search_key(
+        query: str,
+        tag_id: int | None,
+        notebook_id: int | None = None,
+        section_id: int | None = None,
+        days: int | None = None,
+    ) -> tuple:
+        return (
+            (query or "").strip(),
+            int(tag_id) if tag_id is not None else None,
+            int(notebook_id) if notebook_id is not None else None,
+            int(section_id) if section_id is not None else None,
+            int(days) if days is not None else None,
+        )
 
-    def _find_search(self, query: str, tag_id: int | None) -> dict | None:
-        query, tag_id = self._search_key(query, tag_id)
+    def _find_search(
+        self,
+        query: str,
+        tag_id: int | None,
+        notebook_id: int | None = None,
+        section_id: int | None = None,
+        days: int | None = None,
+    ) -> dict | None:
+        key = self._search_key(query, tag_id, notebook_id, section_id, days)
         return self._one(
             """SELECT * FROM searches
-               WHERE query = ?
-                 AND ((tag_id IS NULL AND ? IS NULL) OR tag_id = ?)""",
-            (query, tag_id, tag_id),
+               WHERE query = ? AND tag_id IS ? AND notebook_id IS ?
+                 AND section_id IS ? AND days IS ?""",
+            key,
         )
+
+    _SEARCH_SELECT = """SELECT s.*, t.name AS tag_name,
+                               n.name AS notebook_name, sec.name AS section_name
+                        FROM searches s
+                        LEFT JOIN tags t ON t.id = s.tag_id
+                        LEFT JOIN notebooks n ON n.id = s.notebook_id
+                        LEFT JOIN sections sec ON sec.id = s.section_id"""
 
     def get_search(self, search_id: int) -> dict | None:
         return self._one(
-            """SELECT s.*, t.name AS tag_name FROM searches s
-               LEFT JOIN tags t ON t.id = s.tag_id WHERE s.id = ?""",
+            self._SEARCH_SELECT + " WHERE s.id = ?",
             (search_id,),
         )
 
     def list_saved_searches(self) -> list[dict]:
         return self._all(
-            """SELECT s.*, t.name AS tag_name FROM searches s
-               LEFT JOIN tags t ON t.id = s.tag_id
+            self._SEARCH_SELECT + """
                WHERE s.name <> ''
                ORDER BY s.last_used_at DESC, s.id DESC"""
         )
 
     def list_recent_searches(self, limit: int = 12) -> list[dict]:
         return self._all(
-            """SELECT s.*, t.name AS tag_name FROM searches s
-               LEFT JOIN tags t ON t.id = s.tag_id
+            self._SEARCH_SELECT + """
                WHERE s.name = ''
                ORDER BY s.last_used_at DESC, s.id DESC LIMIT ?""",
             (limit,),
         )
 
-    def touch_search(self, query: str, tag_id: int | None) -> None:
-        query, tag_id = self._search_key(query, tag_id)
-        if not query and tag_id is None:
+    def touch_search(
+        self,
+        query: str,
+        tag_id: int | None,
+        notebook_id: int | None = None,
+        section_id: int | None = None,
+        days: int | None = None,
+    ) -> None:
+        query, tag_id, notebook_id, section_id, days = self._search_key(
+            query, tag_id, notebook_id, section_id, days
+        )
+        if not query and all(value is None for value in (tag_id, notebook_id, section_id, days)):
             return
         stamp = now_str()
-        row = self._find_search(query, tag_id)
+        row = self._find_search(query, tag_id, notebook_id, section_id, days)
         if row:
             self._exec("UPDATE searches SET last_used_at = ? WHERE id = ?", (stamp, row["id"]))
         else:
             self._exec(
-                """INSERT INTO searches(name, query, tag_id, created_at, last_used_at)
-                   VALUES('', ?, ?, ?, ?)""",
-                (query, tag_id, stamp, stamp),
+                """INSERT INTO searches(name, query, tag_id, notebook_id, section_id, days,
+                                         created_at, last_used_at)
+                   VALUES('', ?, ?, ?, ?, ?, ?, ?)""",
+                (query, tag_id, notebook_id, section_id, days, stamp, stamp),
             )
         self.conn.execute(
             """DELETE FROM searches WHERE name = '' AND id NOT IN (
@@ -802,15 +852,25 @@ class Store:
         )
         self.conn.commit()
 
-    def save_search(self, name: str, query: str, tag_id: int | None) -> int:
+    def save_search(
+        self,
+        name: str,
+        query: str,
+        tag_id: int | None,
+        notebook_id: int | None = None,
+        section_id: int | None = None,
+        days: int | None = None,
+    ) -> int:
         name = " ".join((name or "").split())[:60].strip()
-        query, tag_id = self._search_key(query, tag_id)
+        query, tag_id, notebook_id, section_id, days = self._search_key(
+            query, tag_id, notebook_id, section_id, days
+        )
         if not name:
             raise ValueError("搜索名称不能为空")
-        if not query and tag_id is None:
+        if not query and all(value is None for value in (tag_id, notebook_id, section_id, days)):
             raise ValueError("当前没有搜索条件")
         stamp = now_str()
-        exact = self._find_search(query, tag_id)
+        exact = self._find_search(query, tag_id, notebook_id, section_id, days)
         by_name = self._one(
             "SELECT id FROM searches WHERE name = ? COLLATE NOCASE", (name,)
         )
@@ -818,8 +878,9 @@ class Store:
             if by_name:
                 search_id = int(by_name["id"])
                 self.conn.execute(
-                    "UPDATE searches SET name = ?, query = ?, tag_id = ?, last_used_at = ? WHERE id = ?",
-                    (name, query, tag_id, stamp, search_id),
+                    """UPDATE searches SET name = ?, query = ?, tag_id = ?, notebook_id = ?,
+                               section_id = ?, days = ?, last_used_at = ? WHERE id = ?""",
+                    (name, query, tag_id, notebook_id, section_id, days, stamp, search_id),
                 )
                 if exact and int(exact["id"]) != search_id:
                     self.conn.execute("DELETE FROM searches WHERE id = ?", (exact["id"],))
@@ -831,9 +892,10 @@ class Store:
                 )
             else:
                 cur = self.conn.execute(
-                    """INSERT INTO searches(name, query, tag_id, created_at, last_used_at)
-                       VALUES(?, ?, ?, ?, ?)""",
-                    (name, query, tag_id, stamp, stamp),
+                    """INSERT INTO searches(name, query, tag_id, notebook_id, section_id, days,
+                                             created_at, last_used_at)
+                       VALUES(?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (name, query, tag_id, notebook_id, section_id, days, stamp, stamp),
                 )
                 search_id = int(cur.lastrowid)
             self.conn.commit()
@@ -1048,15 +1110,32 @@ class Store:
     def get_template(self, template_id: int) -> dict | None:
         return self._one("SELECT * FROM templates WHERE id = ?", (template_id,))
 
-    def create_template(self, name: str, description: str, html: str, title: str = "") -> int:
+    def create_template(
+        self,
+        name: str,
+        description: str,
+        html: str,
+        title: str = "",
+        ink: str = "{}",
+        objects: str = "{}",
+    ) -> int:
         name = " ".join((name or "").split())[:60].strip()
         if not name:
             raise ValueError("模板名称不能为空")
         sort = self._one("SELECT COALESCE(MAX(sort), -1) + 1 AS n FROM templates")["n"]
         cur = self._exec(
-            """INSERT INTO templates(name, description, title, html, builtin, sort, created_at)
-               VALUES(?, ?, ?, ?, 0, ?, ?)""",
-            (name, (description or "").strip()[:200], (title or name).strip(), html or "", sort, now_str()),
+            """INSERT INTO templates(name, description, title, html, ink, objects, builtin, sort, created_at)
+               VALUES(?, ?, ?, ?, ?, ?, 0, ?, ?)""",
+            (
+                name,
+                (description or "").strip()[:200],
+                (title or name).strip(),
+                html or "",
+                ink or "{}",
+                objects or "{}",
+                sort,
+                now_str(),
+            ),
         )
         return int(cur.lastrowid)
 
@@ -1070,7 +1149,12 @@ class Store:
         today = datetime.now().strftime("%Y-%m-%d")
         title = (template.get("title") or template.get("name") or "").replace("{date}", today)
         html = (template.get("html") or "").replace("{date}", today)
-        return self.create_page(section_id, title, html, html_to_text(html), at_top=True)
+        page_id = self.create_page(section_id, title, html, html_to_text(html), at_top=True)
+        ink = (template.get("ink") or "{}").replace("{date}", today)
+        objects = (template.get("objects") or "{}").replace("{date}", today)
+        if ink != "{}" or objects != "{}":
+            self.update_page(page_id, ink=ink, objects=objects, record_history=False)
+        return page_id
 
     # ---------------------------------------------------------------- 资源
     @staticmethod
@@ -1266,6 +1350,11 @@ class Store:
             self.conn.row_factory = sqlite3.Row
             self.conn.execute("PRAGMA foreign_keys = ON")
             self.conn.execute("PRAGMA journal_mode = WAL")
+        try:
+            self.conn.execute("PRAGMA cache_size = -20000")
+            self.conn.execute("PRAGMA temp_store = MEMORY")
+        except Exception:
+            pass
         self.migrated_from = migrate(self.conn, self.db_path, self.backup_dir)
         self.schema_version = SCHEMA_VERSION
         self._fts_available = has_fts5(self.conn)

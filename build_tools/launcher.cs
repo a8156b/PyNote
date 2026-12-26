@@ -13,12 +13,12 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("PyNote")]
 [assembly: AssemblyCompany("PyNote")]
 [assembly: AssemblyCopyright("For personal use")]
-[assembly: AssemblyVersion("1.7.0.0")]
-[assembly: AssemblyFileVersion("1.7.0.0")]
+[assembly: AssemblyVersion("1.8.0.0")]
+[assembly: AssemblyFileVersion("1.8.0.0")]
 
 internal static class Program
 {
-    private const string AppVersion = "1.7.0.0";
+    private const string AppVersion = "1.8.0.0";
 
     [STAThread]
     private static void Main()
@@ -175,7 +175,23 @@ internal static class Program
         {
             Directory.Delete(appDir, true);
         }
-        Directory.Move(staging, appDir);
+        for (int attempt = 0; attempt < 60; attempt++)
+        {
+            try
+            {
+                Directory.Move(staging, appDir);
+                break;
+            }
+            catch (Exception)
+            {
+                // 杀毒软件刚扫描完新解压的文件时可能短暂占用目录。
+                if (attempt == 59)
+                {
+                    throw;
+                }
+                System.Threading.Thread.Sleep(250);
+            }
+        }
         File.WriteAllText(Path.Combine(root, "version.txt"), AppVersion);
     }
 

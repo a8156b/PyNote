@@ -185,11 +185,12 @@ def build_launcher(payload: Path) -> Path:
 
 
 def write_release_readme() -> None:
-    text = """PyNote 1.7.0 使用方式
+    text = """PyNote 1.8.0 使用方式
 ================
 
-这一版完成 1.6：HTML/Markdown/DOCX/PDF 导入，DOCX 导出，
-整分区/整笔记本批量导出，以及只读 HTML 分享包。
+这一版完成 1.7：Windows OCR 图片/扫描 PDF 文字识别、
+保存当前页为模板（含墨迹/浮动对象）、
+按标签/笔记本/分区/更新时间的高级搜索和保存筛选。
 
 方式一（推荐日常使用）：便携版
   解压 PyNote-Portable.zip，双击 PyNote\\PyNote.exe。

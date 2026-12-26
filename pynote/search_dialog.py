@@ -161,6 +161,9 @@ class SearchDialog(QDialog):
         self._timer.setInterval(140)
         self._timer.timeout.connect(self._run_search)
         self.search_edit.textChanged.connect(lambda _: self._timer.start())
+        self.notebook_combo.currentIndexChanged.connect(self._on_notebook_filter_changed)
+        self.section_combo.currentIndexChanged.connect(lambda _: self._timer.start())
+        self.date_combo.currentIndexChanged.connect(lambda _: self._timer.start())
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -213,10 +216,30 @@ class SearchDialog(QDialog):
         self.save_button = QPushButton("保存当前搜索", self)
         self.save_button.setObjectName("GhostButton")
         self.save_button.setCursor(Qt.PointingHandCursor)
-        self.save_button.setToolTip("保存关键词和标签筛选，方便下次一键打开")
+        self.save_button.setToolTip("保存关键词和筛选条件，方便下次一键打开")
         self.save_button.clicked.connect(self._save_current_search)
         filter_row.addWidget(self.save_button)
         layout.addLayout(filter_row)
+
+        advanced_row = QHBoxLayout()
+        advanced_row.setContentsMargins(4, 0, 4, 0)
+        advanced_row.addWidget(QLabel("范围", self))
+        self.notebook_combo = QComboBox(self)
+        self.notebook_combo.addItem("全部笔记本", None)
+        for notebook in self.store.list_notebooks():
+            self.notebook_combo.addItem(str(notebook["name"]), int(notebook["id"]))
+        advanced_row.addWidget(self.notebook_combo)
+        self.section_combo = QComboBox(self)
+        self.section_combo.setMinimumWidth(130)
+        self._populate_sections(None)
+        advanced_row.addWidget(self.section_combo)
+        self.date_combo = QComboBox(self)
+        self.date_combo.addItem("全部时间", None)
+        for label, days in (("最近 7 天", 7), ("最近 30 天", 30), ("最近 90 天", 90), ("最近一年", 365)):
+            self.date_combo.addItem(label, days)
+        advanced_row.addWidget(self.date_combo)
+        advanced_row.addStretch(1)
+        layout.addLayout(advanced_row)
 
         info_row = QHBoxLayout()
         info_row.setContentsMargins(4, 0, 4, 0)
@@ -276,18 +299,48 @@ class SearchDialog(QDialog):
         self.search_edit.setFocus()
         self.search_edit.selectAll()
 
+    def _populate_sections(self, notebook_id: int | None) -> None:
+        self.section_combo.blockSignals(True)
+        try:
+            self.section_combo.clear()
+            self.section_combo.addItem("全部分区", None)
+            if notebook_id is None:
+                for notebook in self.store.list_notebooks():
+                    for section in self.store.list_sections(int(notebook["id"])):
+                        self.section_combo.addItem(
+                            f"{notebook['name']} / {section['name']}", int(section["id"])
+                        )
+            else:
+                for section in self.store.list_sections(int(notebook_id)):
+                    self.section_combo.addItem(str(section["name"]), int(section["id"]))
+            self.section_combo.setCurrentIndex(0)
+        finally:
+            self.section_combo.blockSignals(False)
+
+    def _on_notebook_filter_changed(self, _index: int) -> None:
+        self._populate_sections(self.notebook_combo.currentData())
+        self._timer.start()
+
+    def _current_filters(self) -> dict:
+        return {
+            "tag_id": self.tag_combo.currentData(),
+            "notebook_id": self.notebook_combo.currentData(),
+            "section_id": self.section_combo.currentData(),
+            "days": self.date_combo.currentData(),
+        }
+
     def _run_search(self) -> None:
         query = self.search_edit.text().strip()
-        tag_id = self.tag_combo.currentData()
+        filters = self._current_filters()
         if not query:
-            if tag_id is None:
+            if all(value is None for value in filters.values()):
                 self.results = []
                 self.list.clear()
                 self.stack.setCurrentIndex(1)
                 self.empty_label.setText("输入关键词开始搜索")
                 self.info_label.setText("输入关键词，搜索所有笔记的标题、正文和标签")
                 return
-        self.results = self.store.search(query, limit=100, tag_id=tag_id)
+        self.results = self.store.search(query, limit=100, **filters)
         self.list.clear()
         delegate = self.list.itemDelegate()
         delegate.query = query
@@ -299,15 +352,18 @@ class SearchDialog(QDialog):
         if self.results:
             self.stack.setCurrentIndex(0)
             self.list.setCurrentRow(0)
-            self.info_label.setText(f"找到 {len(self.results)} 条结果")
+            if len(self.results) >= 100:
+                self.info_label.setText("显示前 100 条结果；可以增加筛选条件缩小范围")
+            else:
+                self.info_label.setText(f"找到 {len(self.results)} 条结果")
         else:
             self.stack.setCurrentIndex(1)
             if query:
                 self.empty_label.setText("没有找到相关笔记")
-                self.info_label.setText("试试更短的关键词，或切换标签筛选")
+                self.info_label.setText("试试更短的关键词，或调整标签、范围、时间筛选")
             else:
-                self.empty_label.setText("这个标签下还没有页面")
-                self.info_label.setText("给页面加标签，或换一个标签")
+                self.empty_label.setText("这些筛选条件下还没有页面")
+                self.info_label.setText("放宽标签、范围或时间筛选再试试")
         self.list.viewport().update()
 
     def _activate_first(self) -> None:
@@ -332,6 +388,9 @@ class SearchDialog(QDialog):
                     "name": saved["name"],
                     "query": saved["query"],
                     "tag_id": saved["tag_id"],
+                    "notebook_id": saved.get("notebook_id"),
+                    "section_id": saved.get("section_id"),
+                    "days": saved.get("days"),
                     "saved": True,
                 }
                 self.preset_combo.addItem(
@@ -343,6 +402,9 @@ class SearchDialog(QDialog):
                     "name": "",
                     "query": recent["query"],
                     "tag_id": recent["tag_id"],
+                    "notebook_id": recent.get("notebook_id"),
+                    "section_id": recent.get("section_id"),
+                    "days": recent.get("days"),
                     "saved": False,
                 }
                 self.preset_combo.addItem(f"最近  —  {self._describe_search(recent)}", data)
@@ -360,11 +422,20 @@ class SearchDialog(QDialog):
     def _describe_search(item: dict) -> str:
         query = (item.get("query") or "").strip()
         tag_name = item.get("tag_name") or ""
+        notebook_name = item.get("notebook_name") or ""
+        section_name = item.get("section_name") or ""
+        days = item.get("days")
         parts = []
         if query:
             parts.append(query)
         if tag_name:
             parts.append(f"#{tag_name}")
+        if notebook_name:
+            parts.append(notebook_name)
+        if section_name:
+            parts.append(section_name)
+        if days:
+            parts.append(f"最近{int(days)}天")
         return "  ".join(parts) or "（空）"
 
     def _apply_preset(self, index: int) -> None:
@@ -382,6 +453,26 @@ class SearchDialog(QDialog):
             self.tag_combo.setCurrentIndex(position if position >= 0 else 0)
         finally:
             self.tag_combo.blockSignals(False)
+        notebook_id = data.get("notebook_id")
+        self.notebook_combo.blockSignals(True)
+        try:
+            position = self.notebook_combo.findData(notebook_id)
+            self.notebook_combo.setCurrentIndex(position if position >= 0 else 0)
+        finally:
+            self.notebook_combo.blockSignals(False)
+        self._populate_sections(notebook_id)
+        self.section_combo.blockSignals(True)
+        try:
+            position = self.section_combo.findData(data.get("section_id"))
+            self.section_combo.setCurrentIndex(position if position >= 0 else 0)
+        finally:
+            self.section_combo.blockSignals(False)
+        self.date_combo.blockSignals(True)
+        try:
+            position = self.date_combo.findData(data.get("days"))
+            self.date_combo.setCurrentIndex(position if position >= 0 else 0)
+        finally:
+            self.date_combo.blockSignals(False)
         self._run_search()
 
     def _update_delete_button(self) -> None:
@@ -390,21 +481,23 @@ class SearchDialog(QDialog):
 
     def _save_current_search(self) -> None:
         query = self.search_edit.text().strip()
-        tag_id = self.tag_combo.currentData()
-        if not query and tag_id is None:
+        filters = self._current_filters()
+        if not query and all(value is None for value in filters.values()):
             self.info_label.setText("先输入关键词或选择标签，再保存")
             return
         default_name = query
         if not default_name:
-            data = self.tag_combo.currentData()
-            default_name = self.tag_combo.currentText().lstrip("# ").split(" (")[0]
+            for combo in (self.tag_combo, self.notebook_combo, self.section_combo, self.date_combo):
+                if combo.currentData() is not None:
+                    default_name = combo.currentText().lstrip("# ").split(" (")[0]
+                    break
         name, accepted = QInputDialog.getText(
             self, "保存搜索", "给这个搜索起个名字：", text=default_name
         )
         if not accepted:
             return
         try:
-            search_id = self.store.save_search(name, query, tag_id)
+            search_id = self.store.save_search(name, query, **filters)
         except ValueError as error:
             QMessageBox.information(self, "无法保存", str(error))
             return
@@ -428,9 +521,9 @@ class SearchDialog(QDialog):
 
     def _remember_current(self) -> None:
         query = self.search_edit.text().strip()
-        tag_id = self.tag_combo.currentData()
-        if query or tag_id is not None:
-            self.store.touch_search(query, tag_id)
+        filters = self._current_filters()
+        if query or any(value is not None for value in filters.values()):
+            self.store.touch_search(query, **filters)
 
     def done(self, result: int) -> None:
         self._timer.stop()
