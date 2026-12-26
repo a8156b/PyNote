@@ -13,13 +13,29 @@ class OcrUnavailable(RuntimeError):
     pass
 
 
-def _engine():
+def available_languages() -> list[tuple[str, str]]:
+    try:
+        from winrt.windows.media.ocr import OcrEngine
+
+        return [
+            (str(language.language_tag), str(language.display_name))
+            for language in OcrEngine.available_recognizer_languages
+        ]
+    except Exception:
+        return []
+
+
+def _engine(language: str | None = None):
     try:
         from winrt.windows.globalization import Language
         from winrt.windows.media.ocr import OcrEngine
     except Exception as error:  # pragma: no cover - depends on Windows install
         raise OcrUnavailable("当前系统没有可用的 Windows OCR 组件") from error
-    for tag in ("zh-Hans-CN", "zh-CN", "en-US"):
+    preferred = [language] if language else []
+    preferred.extend(["zh-Hans-CN", "zh-CN", "en-US"])
+    for tag in preferred:
+        if not tag:
+            continue
         try:
             engine = OcrEngine.try_create_from_language(Language(tag))
         except Exception:
@@ -72,7 +88,34 @@ def _trim_content(image: QImage) -> QImage:
         return image
 
 
-async def _recognize(qimage: QImage) -> str:
+def _layout_lines(lines) -> str:
+    boxes: list[tuple[float, float, float, float, str]] = []
+    for line in lines:
+        text = _clean_line(line.text)
+        words = list(line.words)
+        if not text or not words:
+            continue
+        rects = [word.bounding_rect for word in words]
+        top = min(float(rect.y) for rect in rects)
+        bottom = max(float(rect.y + rect.height) for rect in rects)
+        left = min(float(rect.x) for rect in rects)
+        right = max(float(rect.x + rect.width) for rect in rects)
+        boxes.append((top, left, bottom, right, text))
+    if not boxes:
+        return ""
+    heights = [max(1.0, box[2] - box[0]) for box in boxes]
+    typical = sum(heights) / len(heights)
+    parts: list[str] = []
+    previous_bottom: float | None = None
+    for top, _left, bottom, _right, text in boxes:
+        if previous_bottom is not None and (top - previous_bottom) > typical * 0.9:
+            parts.append("")
+        parts.append(text)
+        previous_bottom = bottom
+    return "\n".join(parts).strip()
+
+
+async def _recognize(qimage: QImage, language: str | None = None) -> str:
     from winrt.windows.graphics.imaging import BitmapDecoder
     from winrt.windows.storage.streams import DataWriter, InMemoryRandomAccessStream
 
@@ -89,12 +132,11 @@ async def _recognize(qimage: QImage) -> str:
     stream.seek(0)
     decoder = await BitmapDecoder.create_async(stream)
     bitmap = await decoder.get_software_bitmap_async()
-    result = await _engine().recognize_async(bitmap)
-    lines = [line.text for line in result.lines if line.text.strip()]
-    return "\n".join(_clean_line(line) for line in lines).strip()
+    result = await _engine(language).recognize_async(bitmap)
+    return _layout_lines(result.lines)
 
 
-def recognize_qimage(image: QImage) -> str:
+def recognize_qimage(image: QImage, language: str | None = None) -> str:
     if image.isNull():
         raise ValueError("图片为空")
     prepared = image.convertToFormat(QImage.Format_ARGB32)
@@ -121,19 +163,19 @@ def recognize_qimage(image: QImage) -> str:
         )
     loop = asyncio.new_event_loop()
     try:
-        return loop.run_until_complete(_recognize(prepared))
+        return loop.run_until_complete(_recognize(prepared, language))
     finally:
         loop.close()
 
 
-def recognize_image_file(path: Path | str) -> str:
+def recognize_image_file(path: Path | str, language: str | None = None) -> str:
     image = QImage(str(path))
     if image.isNull():
         raise ValueError("无法读取图片")
-    return recognize_qimage(image)
+    return recognize_qimage(image, language)
 
 
-def recognize_pdf(path: Path | str, progress=None) -> list[tuple[int, QImage, str]]:
+def recognize_pdf(path: Path | str, progress=None, language: str | None = None) -> list[tuple[int, QImage, str]]:
     from PySide6.QtPdf import QPdfDocument
 
     pdf = QPdfDocument()
@@ -151,6 +193,6 @@ def recognize_pdf(path: Path | str, progress=None) -> list[tuple[int, QImage, st
         image = pdf.render(index, QSize(width, height))
         if image.isNull():
             continue
-        text = recognize_qimage(image)
+        text = recognize_qimage(image, language)
         pages.append((index + 1, image, text))
     return pages

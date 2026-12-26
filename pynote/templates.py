@@ -64,30 +64,35 @@ DIARY_HTML = """
 BUILTIN_TEMPLATES = (
     {
         "name": "会议记录",
+        "category": "工作",
         "description": "会议信息、议题、结论与行动项",
         "title": "会议记录 {date}",
         "html": MEETING_HTML,
     },
     {
         "name": "周报",
+        "category": "工作",
         "description": "本周完成、进行中、下周计划",
         "title": "周报 {date}",
         "html": WEEKLY_HTML,
     },
     {
         "name": "读书笔记",
+        "category": "学习",
         "description": "核心观点、原文摘录、行动清单",
         "title": "读书笔记",
         "html": READING_HTML,
     },
     {
         "name": "待办清单",
+        "category": "工作",
         "description": "今天、稍后、完成记录",
         "title": "待办清单 {date}",
         "html": TODO_HTML,
     },
     {
         "name": "日记",
+        "category": "生活",
         "description": "今天发生的事、感受、明天",
         "title": "日记 {date}",
         "html": DIARY_HTML,

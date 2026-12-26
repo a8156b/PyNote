@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 
 @dataclass(frozen=True)
@@ -321,6 +321,13 @@ def _m010_templates_canvas_and_search_filters(conn: sqlite3.Connection) -> None:
     )
 
 
+def _m011_template_categories(conn: sqlite3.Connection) -> None:
+    columns = _columns(conn, "templates")
+    if "category" not in columns:
+        conn.execute("ALTER TABLE templates ADD COLUMN category TEXT NOT NULL DEFAULT '未分类'")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_templates_category ON templates(category, sort, id)")
+
+
 MIGRATIONS = (
     Migration(1, "基础表", _m001_base),
     Migration(2, "画布字段", _m002_canvas_columns),
@@ -332,6 +339,7 @@ MIGRATIONS = (
     Migration(8, "保存搜索与最近搜索", _m008_saved_searches),
     Migration(9, "页面历史版本", _m009_page_history),
     Migration(10, "模板画布与搜索筛选", _m010_templates_canvas_and_search_filters),
+    Migration(11, "模板分类", _m011_template_categories),
 )
 
 

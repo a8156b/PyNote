@@ -1087,16 +1087,22 @@ class Store:
         existing = {row["name"] for row in self._all("SELECT name FROM templates")}
         for index, template in enumerate(BUILTIN_TEMPLATES):
             if template["name"] in existing:
+                self._exec(
+                    """UPDATE templates SET category = ?
+                       WHERE name = ? AND builtin = 1 AND (category = '' OR category = '未分类')""",
+                    (template.get("category") or "未分类", template["name"]),
+                )
                 continue
             self._exec(
                 """INSERT OR IGNORE INTO templates
-                       (name, description, title, html, builtin, sort, created_at)
-                   VALUES(?, ?, ?, ?, 1, ?, ?)""",
+                       (name, description, title, html, category, builtin, sort, created_at)
+                   VALUES(?, ?, ?, ?, ?, 1, ?, ?)""",
                 (
                     template["name"],
                     template["description"],
                     template["title"],
                     template["html"],
+                    template.get("category") or "未分类",
                     index,
                     now_str(),
                 ),
@@ -1118,14 +1124,15 @@ class Store:
         title: str = "",
         ink: str = "{}",
         objects: str = "{}",
+        category: str = "未分类",
     ) -> int:
         name = " ".join((name or "").split())[:60].strip()
         if not name:
             raise ValueError("模板名称不能为空")
         sort = self._one("SELECT COALESCE(MAX(sort), -1) + 1 AS n FROM templates")["n"]
         cur = self._exec(
-            """INSERT INTO templates(name, description, title, html, ink, objects, builtin, sort, created_at)
-               VALUES(?, ?, ?, ?, ?, ?, 0, ?, ?)""",
+            """INSERT INTO templates(name, description, title, html, ink, objects, category, builtin, sort, created_at)
+               VALUES(?, ?, ?, ?, ?, ?, ?, 0, ?, ?)""",
             (
                 name,
                 (description or "").strip()[:200],
@@ -1133,6 +1140,7 @@ class Store:
                 html or "",
                 ink or "{}",
                 objects or "{}",
+                " ".join((category or "").split())[:30].strip() or "未分类",
                 sort,
                 now_str(),
             ),
@@ -1141,6 +1149,50 @@ class Store:
 
     def delete_template(self, template_id: int) -> None:
         self._exec("DELETE FROM templates WHERE id = ? AND builtin = 0", (template_id,))
+
+    def update_template(self, template_id: int, **changes) -> None:
+        template = self.get_template(template_id)
+        if not template:
+            return
+        if int(template.get("builtin") or 0):
+            raise ValueError("内置模板不能修改")
+        fields: list[str] = []
+        args: list = []
+        if "name" in changes and changes["name"] is not None:
+            name = " ".join(str(changes["name"]).split())[:60].strip()
+            if not name:
+                raise ValueError("模板名称不能为空")
+            duplicate = self._one(
+                "SELECT id FROM templates WHERE name = ? COLLATE NOCASE AND id <> ?",
+                (name, template_id),
+            )
+            if duplicate:
+                raise ValueError("已经有同名模板")
+            fields.append("name = ?")
+            args.append(name)
+        if "description" in changes and changes["description"] is not None:
+            fields.append("description = ?")
+            args.append(str(changes["description"]).strip()[:200])
+        if "title" in changes and changes["title"] is not None:
+            fields.append("title = ?")
+            args.append(str(changes["title"]).strip() or template.get("name") or "模板")
+        if "html" in changes and changes["html"] is not None:
+            fields.append("html = ?")
+            args.append(str(changes["html"]))
+        if "ink" in changes and changes["ink"] is not None:
+            fields.append("ink = ?")
+            args.append(str(changes["ink"]))
+        if "objects" in changes and changes["objects"] is not None:
+            fields.append("objects = ?")
+            args.append(str(changes["objects"]))
+        if "category" in changes and changes["category"] is not None:
+            category = " ".join(str(changes["category"]).split())[:30].strip() or "未分类"
+            fields.append("category = ?")
+            args.append(category)
+        if not fields:
+            return
+        args.append(template_id)
+        self._exec(f"UPDATE templates SET {', '.join(fields)} WHERE id = ?", args)
 
     def create_page_from_template(self, section_id: int, template_id: int) -> int | None:
         template = self.get_template(template_id)

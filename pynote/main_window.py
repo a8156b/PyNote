@@ -299,6 +299,7 @@ class MainWindow(QMainWindow):
             Command("page.new", "新建页面", self.new_page, "Ctrl+N", "page"),
             Command("template.new", "从模板新建页面…", self.new_page_from_template, "Ctrl+Shift+M", "calendar"),
             Command("template.save", "保存当前页为模板…", self.save_current_page_as_template, enabled_when=has_page),
+            Command("template.manage", "模板管理…", self.open_template_manager),
             Command("file.save", "立即保存", self._manual_save, "Ctrl+S", "check"),
             Command("search.open", "搜索全部笔记…", self.open_search, "Ctrl+E", "search"),
             Command("todo.dashboard", "全局待办…", self.open_todos, "Ctrl+Shift+L", "checklist"),
@@ -320,6 +321,7 @@ class MainWindow(QMainWindow):
             Command("ink.toggle", "开启 / 关闭绘图层", self.editor.toggle_ink_mode, "Ctrl+Shift+D", "pen", has_page),
             Command("trash.open", "回收站…", self.open_trash, icon="trash"),
             Command("file.import", "导入文件…", self.import_file, icon="import"),
+            Command("file.import_many", "批量导入文件…", self.batch_import_files, icon="import"),
             Command("file.ocr", "OCR 识别图片/PDF…", self.ocr_recognize_file, icon="search"),
             Command("file.export_section", "导出当前分区…", self.export_current_section, icon="export"),
             Command("file.export_notebook", "导出当前笔记本…", self.export_current_notebook, icon="export"),
@@ -721,6 +723,14 @@ class MainWindow(QMainWindow):
             objects=page.get("objects") or "{}",
         )
         self.statusBar().showMessage(f"已保存模板「{name}」", 4000)
+
+    def open_template_manager(self) -> None:
+        self._flush_save()
+        current_page = self.store.get_page(self.active_page_id) if self.active_page_id else None
+        from .template_manager import TemplateManagerDialog
+
+        dialog = TemplateManagerDialog(self, self.store, current_page)
+        dialog.exec()
 
     # ------------------------------------------------------------------ 标签
     def edit_tags(self) -> None:
@@ -1255,66 +1265,107 @@ class MainWindow(QMainWindow):
         self.refresh(page_id=page_id)
         self.statusBar().showMessage(f"已导入「{imported.title}」", 4000)
 
-    def _ocr_image_page(self, path: Path, section_id: int) -> int:
-        from . import ocr
-
-        image = QImage(str(path))
-        if image.isNull():
-            raise ValueError("无法读取图片")
-        text = ocr.recognize_qimage(image)
-        suffix = path.suffix.lower() if path.suffix else ".png"
-        asset_name = f"{uuid.uuid4().hex}{suffix}"
-        asset_codec.copy_file(path, asset_name)
-        width = 520
-        height = max(1, round(width * image.height() / max(1, image.width())))
-        html = text_to_html(text or "（未识别到文字）")
-        html += f'<p><img src="asset:{asset_name}" width="{width}" height="{height}" /></p>'
-        return self.store.create_page(
-            section_id,
-            f"{path.stem} · OCR",
-            html,
-            text or "（未识别到文字）",
+    def batch_import_files(self) -> None:
+        if self.active_section_id is None:
+            self.new_section()
+            if self.active_section_id is None:
+                return
+        self._flush_save()
+        paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            "批量导入文件",
+            "",
+            "可导入文件 (*.txt *.md *.markdown *.html *.htm *.docx *.pdf);;所有文件 (*.*)",
         )
-
-    def _ocr_pdf_pages(self, path: Path, section_id: int) -> list[int]:
-        from . import ocr
-
-        progress = QProgressDialog("正在识别 PDF 文字…", "取消", 0, 0, self)
-        progress.setWindowTitle("OCR 识别")
+        if not paths:
+            return
+        progress = QProgressDialog("正在导入文件…", "取消", 0, len(paths), self)
+        progress.setWindowTitle("批量导入")
         progress.setWindowModality(Qt.WindowModal)
         progress.setMinimumDuration(0)
-        progress.setValue(0)
-        QApplication.processEvents()
-
-        def update_progress(index: int, total: int) -> bool:
-            progress.setMaximum(total)
+        errors: list[str] = []
+        imported_count = 0
+        last_page_id: int | None = None
+        section_id = self.active_section_id
+        for index, source in enumerate(paths):
+            if progress.wasCanceled():
+                break
             progress.setValue(index)
             QApplication.processEvents()
-            return not progress.wasCanceled()
-
-        pages = ocr.recognize_pdf(path, update_progress)
+            try:
+                imported = import_document(source)
+                page_id = self.store.create_page(
+                    section_id, imported.title, imported.html, imported.text
+                )
+                if imported.objects:
+                    self.store.update_page(
+                        page_id,
+                        objects=encode_objects(imported.canvas_width, imported.objects),
+                        record_history=False,
+                    )
+                last_page_id = page_id
+                imported_count += 1
+            except Exception as error:  # noqa: BLE001
+                errors.append(f"{Path(source).name}: {error}")
+        progress.setValue(len(paths))
         progress.close()
-        if not pages:
-            return []
-        pdf_asset = f"{uuid.uuid4().hex}.pdf"
-        asset_codec.copy_file(path, pdf_asset)
+        if last_page_id is not None:
+            self.refresh(page_id=last_page_id)
+        if errors:
+            QMessageBox.warning(self, "部分文件导入失败", "\n".join(errors[:10]))
+        self.statusBar().showMessage(f"已批量导入 {imported_count} 个文件", 5000)
+
+    def _ocr_choose_language(self) -> str | None:
+        from . import ocr
+
+        languages = ocr.available_languages()
+        if not languages:
+            raise ocr.OcrUnavailable("没有安装可用的 Windows OCR 语言包")
+        saved = str(self.settings.value("ocr_language", "") or "")
+        labels = [name for _tag, name in languages]
+        current = next((index for index, (tag, _name) in enumerate(languages) if tag == saved), 0)
+        if not saved:
+            current = next(
+                (index for index, (tag, _name) in enumerate(languages) if "zh" in tag.lower()), 0
+            )
+        if len(languages) == 1:
+            return languages[0][0]
+        label, accepted = QInputDialog.getItem(
+            self, "OCR 语言", "选择识别语言：", labels, current, False
+        )
+        if not accepted:
+            return None
+        index = max(0, labels.index(label))
+        tag = languages[index][0]
+        self.settings.setValue("ocr_language", tag)
+        return tag
+
+    def _ocr_create_pages(self, path: Path, section_id: int, entries: list[dict]) -> list[int]:
+        is_pdf = path.suffix.lower() == ".pdf"
+        pdf_asset = ""
+        if is_pdf:
+            pdf_asset = f"{uuid.uuid4().hex}.pdf"
+            asset_codec.copy_file(path, pdf_asset)
         page_ids: list[int] = []
-        first_page_number = pages[0][0]
-        for page_number, image, text in pages:
+        for index, entry in enumerate(entries):
+            image = entry.get("image")
+            if not isinstance(image, QImage) or image.isNull():
+                continue
             preview_name = f"{uuid.uuid4().hex}.png"
             if not asset_codec.save_image(preview_name, image):
                 continue
+            text = str(entry.get("review_text") or "").strip()
             width = 520
             height = max(1, round(width * image.height() / max(1, image.width())))
             html = text_to_html(text or "（未识别到文字）")
             html += f'<p><img src="asset:{preview_name}" width="{width}" height="{height}" /></p>'
             page_id = self.store.create_page(
                 section_id,
-                f"{path.stem} · 第 {page_number} 页",
+                str(entry.get("title") or f"{path.stem} · OCR"),
                 html,
                 text or "（未识别到文字）",
             )
-            if page_number == first_page_number:
+            if is_pdf and index == 0:
                 file_item = {
                     "id": uuid.uuid4().hex,
                     "type": "file",
@@ -1336,6 +1387,29 @@ class MainWindow(QMainWindow):
             page_ids.append(page_id)
         return page_ids
 
+    def _ocr_append_to_current(self, entries: list[dict]) -> bool:
+        if self.active_page_id is None or self.editor.current_page is None:
+            return False
+        self._flush_save()
+        cursor = self.editor.editor.textCursor()
+        cursor.movePosition(QTextCursor.End)
+        cursor.beginEditBlock()
+        for index, entry in enumerate(entries):
+            text = str(entry.get("review_text") or "").strip()
+            if not text:
+                continue
+            if index and cursor.block().text().strip():
+                cursor.insertHtml("<hr>")
+                cursor.insertBlock()
+            elif cursor.block().text().strip():
+                cursor.insertBlock()
+            cursor.insertHtml(text_to_html(text))
+        cursor.endEditBlock()
+        self.editor.editor.setTextCursor(cursor)
+        self.editor.editor.setFocus()
+        self._flush_save()
+        return True
+
     def ocr_recognize_file(self) -> None:
         if self.active_section_id is None:
             self.new_section()
@@ -1351,19 +1425,69 @@ class MainWindow(QMainWindow):
             return
         source = Path(path)
         section_id = self.active_section_id
+        from . import ocr
+
+        try:
+            language = self._ocr_choose_language()
+        except Exception as error:  # noqa: BLE001
+            show_message(self, "OCR 不可用", str(error))
+            return
+        if language is None:
+            return
         QApplication.setOverrideCursor(Qt.WaitCursor)
+        progress: QProgressDialog | None = None
         try:
             if source.suffix.lower() == ".pdf":
-                page_ids = self._ocr_pdf_pages(source, section_id)
+                progress = QProgressDialog("正在识别 PDF 文字…", "取消", 0, 0, self)
+                progress.setWindowTitle("OCR 识别")
+                progress.setWindowModality(Qt.WindowModal)
+                progress.setMinimumDuration(0)
+                progress.setValue(0)
+                QApplication.processEvents()
+
+                def update_progress(index: int, total: int) -> bool:
+                    if progress is None:
+                        return True
+                    progress.setMaximum(total)
+                    progress.setValue(index)
+                    QApplication.processEvents()
+                    return not progress.wasCanceled()
+
+                pages = ocr.recognize_pdf(source, update_progress, language)
+                progress.close()
+                progress = None
+                entries = [
+                    {"title": f"{source.stem} · 第 {number} 页", "text": text, "image": image}
+                    for number, image, text in pages
+                ]
             else:
-                page_ids = [self._ocr_image_page(source, section_id)]
+                image = QImage(str(source))
+                if image.isNull():
+                    raise ValueError("无法读取图片")
+                text = ocr.recognize_qimage(image, language)
+                entries = [{"title": f"{source.stem} · OCR", "text": text, "image": image}]
         except Exception as error:  # noqa: BLE001
+            if progress is not None:
+                progress.close()
             QApplication.restoreOverrideCursor()
             QApplication.processEvents()
             show_message(self, "OCR 失败", f"无法完成文字识别：\n{error}")
             return
-        else:
-            QApplication.restoreOverrideCursor()
+        QApplication.restoreOverrideCursor()
+        if not entries:
+            show_message(self, "OCR 已取消", "没有可处理的识别结果。")
+            return
+        from .ocr_dialog import OcrReviewDialog
+
+        review = OcrReviewDialog(self, entries, can_append=self.active_page_id is not None)
+        if review.exec() != QDialog.Accepted:
+            return
+        reviewed = review.reviewed_entries()
+        if review.action == "append":
+            if self._ocr_append_to_current(reviewed):
+                self.statusBar().showMessage("OCR 文字已追加到当前页面", 5000)
+            return
+        page_ids = self._ocr_create_pages(source, section_id, reviewed)
         if page_ids:
             self.refresh(page_id=page_ids[0])
             self.statusBar().showMessage(f"OCR 已生成 {len(page_ids)} 个页面", 5000)
@@ -1597,6 +1721,7 @@ class MainWindow(QMainWindow):
         add("template.new")
         if self.active_page_id:
             add("template.save")
+        add("template.manage")
         menu.addSeparator()
         add("search.open")
         add("todo.dashboard")
@@ -1605,6 +1730,7 @@ class MainWindow(QMainWindow):
         add("trash.open")
         menu.addSeparator()
         add("file.import")
+        add("file.import_many")
         add("file.ocr")
         if self.active_section_id is not None:
             add("file.export_section")

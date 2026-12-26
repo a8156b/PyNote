@@ -23,6 +23,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .utils import escape_html
+
 
 class _BaseDialog(QDialog):
     def __init__(self, parent: QWidget | None, title: str) -> None:
@@ -350,7 +352,8 @@ class TemplateDialog(_BaseDialog):
         self.list.setObjectName("TemplateList")
         self.list.setMinimumWidth(210)
         for template in templates:
-            item = QListWidgetItem(template.get("name") or "未命名模板")
+            category = template.get("category") or "未分类"
+            item = QListWidgetItem(f"{category} · {template.get('name') or '未命名模板'}")
             item.setData(Qt.UserRole, int(template["id"]))
             item.setToolTip(template.get("description") or "")
             self.list.addItem(item)
@@ -375,7 +378,8 @@ class TemplateDialog(_BaseDialog):
         template = self.templates[row]
         description = template.get("description") or ""
         self.preview.setHtml(
-            f"<p style='color:#8c857d;font-size:12px;'>{description}</p>"
+            f"<p style='color:#8c857d;font-size:12px;'>{escape_html(template.get('category') or '未分类')}"
+            f" · {escape_html(description)}</p>"
             + (template.get("html") or "")
         )
 
