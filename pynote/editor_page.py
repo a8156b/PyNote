@@ -13,7 +13,9 @@ class EditorPageMixin:
     """依赖宿主的 editor / ink_overlay / 工具栏控件。"""
 
     def load_page(self, page: dict) -> None:
-        self._disarm_format_painter()
+        keep_locked_painter = self._format_painter_active and self._format_painter_locked
+        if not keep_locked_painter:
+            self._disarm_format_painter()
         if self._ink_mode:
             self._exit_ink_mode()
         self._loading = True
@@ -53,6 +55,8 @@ class EditorPageMixin:
         self._loading = False
         self._update_ink_actions()
         self._sync_format()
+        if keep_locked_painter:
+            self._show_format_painter_hint(popup=False)
         self.statsChanged.emit(word_count(self.editor.toPlainText()))
         if migrated or state_upgraded:
             self.changed.emit()

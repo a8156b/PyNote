@@ -185,11 +185,11 @@ def build_launcher(payload: Path) -> Path:
 
 
 def write_release_readme() -> None:
-    text = """PyNote 1.9.0 使用方式
+    text = """PyNote 1.9.1 使用方式
 ================
 
-这一版完成 1.8：模板管理（分类、编辑、重命名、删除、用当前页更新）、
-OCR 多语言选择、结果审校与追加、版面分段优化，以及批量导入文件。
+这一版修复：锁定格式刷后在页面间切换会丢失格式。
+现在双击锁定后可以跨页面连续套用，按 Esc 或再次点击取消。
 
 方式一（推荐日常使用）：便携版
   解压 PyNote-Portable.zip，双击 PyNote\\PyNote.exe。
