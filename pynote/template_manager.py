@@ -1,10 +1,13 @@
 """自定义模板管理：编辑、分类、用当前页更新、删除。"""
 from __future__ import annotations
 
+from pathlib import Path
+
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
+    QFileDialog,
     QGridLayout,
     QHBoxLayout,
     QInputDialog,
@@ -22,7 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 from .store import Store
-from .utils import escape_html
+from .template_preview import template_preview_html
 
 
 class TemplateEditDialog(QDialog):
@@ -136,11 +139,15 @@ class TemplateManagerDialog(QDialog):
         self.category_button = QPushButton("修改分类…", self)
         self.update_button = QPushButton("用当前页更新", self)
         self.delete_button = QPushButton("删除", self)
+        self.import_button = QPushButton("导入模板包…", self)
+        self.export_button = QPushButton("导出模板包…", self)
         close_button = QPushButton("关闭", self)
         buttons.addWidget(self.edit_button)
         buttons.addWidget(self.category_button)
         buttons.addWidget(self.update_button)
         buttons.addWidget(self.delete_button)
+        buttons.addWidget(self.import_button)
+        buttons.addWidget(self.export_button)
         buttons.addStretch(1)
         buttons.addWidget(close_button)
         layout.addLayout(buttons)
@@ -148,6 +155,8 @@ class TemplateManagerDialog(QDialog):
         self.category_button.clicked.connect(self._change_category)
         self.update_button.clicked.connect(self._update_from_current)
         self.delete_button.clicked.connect(self._delete)
+        self.import_button.clicked.connect(self._import_package)
+        self.export_button.clicked.connect(self._export_package)
         close_button.clicked.connect(self.accept)
         self.update_button.setEnabled(self.current_page is not None)
 
@@ -205,12 +214,7 @@ class TemplateManagerDialog(QDialog):
         template = self._current_template()
         if not template:
             return
-        description = escape_html(str(template.get("description") or ""))
-        self.preview.setHtml(
-            f"<p style='color:#8c857d;font-size:12px;'>{escape_html(str(template.get('category') or '未分类'))}"
-            f" · {description}</p>"
-            + str(template.get("html") or "")
-        )
+        self.preview.setHtml(template_preview_html(template))
 
     def _edit(self) -> None:
         template = self._current_template()
@@ -280,3 +284,51 @@ class TemplateManagerDialog(QDialog):
             return
         self.store.delete_template(int(template["id"]))
         self._refresh()
+
+    def _export_package(self) -> None:
+        templates = self._custom_templates()
+        if not templates:
+            QMessageBox.information(self, "没有可导出的模板", "还没有自定义模板。")
+            return
+        from .template_io import export_template_package
+
+        target, _ = QFileDialog.getSaveFileName(
+            self,
+            "导出模板包",
+            str(Path.home() / "PyNote-templates.zip"),
+            "PyNote 模板包 (*.zip)",
+        )
+        if not target:
+            return
+        if not target.lower().endswith(".zip"):
+            target += ".zip"
+        try:
+            count = export_template_package(
+                self.store, [int(item["id"]) for item in templates], target
+            )
+        except Exception as error:  # noqa: BLE001
+            QMessageBox.warning(self, "导出失败", f"无法导出模板包：\n{error}")
+            return
+        QMessageBox.information(self, "导出完成", f"已导出 {count} 个自定义模板到：\n{target}")
+
+    def _import_package(self) -> None:
+        from .template_io import import_template_package
+
+        source, _ = QFileDialog.getOpenFileName(
+            self,
+            "导入模板包",
+            str(Path.home()),
+            "PyNote 模板包 (*.zip)",
+        )
+        if not source:
+            return
+        try:
+            count = import_template_package(self.store, source)
+        except Exception as error:  # noqa: BLE001
+            QMessageBox.warning(self, "导入失败", f"无法导入模板包：\n{error}")
+            return
+        self.category_combo.blockSignals(True)
+        self.category_combo.setCurrentIndex(0)
+        self.category_combo.blockSignals(False)
+        self._refresh()
+        QMessageBox.information(self, "导入完成", f"已导入 {count} 个模板。")

@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import math
 import re
+import urllib.parse
 from datetime import datetime
 from pathlib import Path
 
@@ -27,7 +28,7 @@ from . import asset_codec
 from .renderer import PageRenderer, page_body_html, render_page_image
 from .theme import MONO_FONT, UI_FONT
 from .todo_shapes import parse_todo_line
-from .utils import escape_html, full_time
+from .utils import escape_html, full_time, safe_filename
 
 _IMG_SRC_RE = re.compile(r'src="asset:([^"]+)"')
 
@@ -139,7 +140,7 @@ def _first_format(block: QTextBlock) -> QTextCharFormat:
     return fmt
 
 
-def _inline_markdown(block: QTextBlock) -> str:
+def _inline_markdown(block: QTextBlock, image_uri=None) -> str:
     parts: list[str] = []
     iterator = block.begin()
     while not iterator.atEnd():
@@ -152,7 +153,7 @@ def _inline_markdown(block: QTextBlock) -> str:
                 image_fmt = fmt.toImageFormat()
                 name = image_fmt.name()
                 if name.startswith("asset:"):
-                    uri = _asset_data_uri(name[6:])
+                    uri = image_uri(name[6:]) if image_uri else _asset_data_uri(name[6:])
                     if uri:
                         parts.append(f"![图片]({uri})")
                 continue
@@ -195,7 +196,7 @@ def _table_markdown(table) -> str:
     return "\n".join(rows)
 
 
-def html_to_markdown(html: str) -> str:
+def html_to_markdown(html: str, image_uri=None) -> str:
     doc = QTextDocument()
     font = QFont(UI_FONT)
     font.setPointSizeF(11.0)
@@ -250,7 +251,7 @@ def html_to_markdown(html: str) -> str:
         size = fmt.fontPointSize()
         parsed_todo = parse_todo_line(text)
         if list_obj is not None and text:
-            item = _inline_markdown(block).strip()
+            item = _inline_markdown(block, image_uri).strip()
             if parsed_todo is not None:
                 shape, checked, rest = parsed_todo
                 marker = shape.checked if checked else shape.empty
@@ -271,7 +272,7 @@ def html_to_markdown(html: str) -> str:
 
         if parsed_todo is not None:
             shape, checked, rest = parsed_todo
-            content = _inline_markdown(block).strip()
+            content = _inline_markdown(block, image_uri).strip()
             marker = shape.checked if checked else shape.empty
             if content.startswith(marker):
                 content = content[len(marker):].lstrip()
@@ -290,19 +291,40 @@ def html_to_markdown(html: str) -> str:
         elif size >= 12.4 and fmt.fontWeight() >= QFont.Bold:
             chunks.append(f"### {text}")
         elif block.blockFormat().leftMargin() > 0 and fmt.fontItalic():
-            quote = "\n".join("> " + line for line in _inline_markdown(block).splitlines())
+            quote = "\n".join("> " + line for line in _inline_markdown(block, image_uri).splitlines())
             chunks.append(quote)
         else:
-            chunks.append(_inline_markdown(block) or text)
+            chunks.append(_inline_markdown(block, image_uri) or text)
         previous_was_list = False
         block = block.next()
     flush_code()
     return "\n\n".join(chunk for chunk in chunks if chunk.strip())
 
 
-def export_markdown(page: dict, path: str | Path) -> None:
+def export_markdown(page: dict, path: str | Path, resource_mode: bool = False) -> None:
     title = page.get("title") or "无标题页面"
-    body = html_to_markdown(page.get("html") or "")
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    assets_dir = target.parent / f"{safe_filename(target.stem) or 'page'}_assets"
+    copied: set[str] = set()
+
+    def asset_uri(name: str) -> str | None:
+        if not resource_mode:
+            return _asset_data_uri(name)
+        safe_name = Path(name).name
+        if not safe_name:
+            return None
+        if safe_name not in copied:
+            try:
+                data = asset_codec.read_bytes(asset_codec.ASSET_DIR / safe_name)
+            except (OSError, ValueError):
+                return None
+            assets_dir.mkdir(parents=True, exist_ok=True)
+            (assets_dir / safe_name).write_bytes(data)
+            copied.add(safe_name)
+        return urllib.parse.quote(f"{assets_dir.name}/{safe_name}", safe="/")
+
+    body = html_to_markdown(page.get("html") or "", image_uri=asset_uri if resource_mode else None)
     if body.lstrip().startswith(f"# {title}"):
         content = body
     else:
@@ -310,13 +332,30 @@ def export_markdown(page: dict, path: str | Path) -> None:
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
     content += f"\n\n---\n\n*创建于 {full_time(page.get('created_at'))} · 由 PyNote 导出 · {stamp}*\n"
     if PageRenderer(page).has_canvas:
-        uri = _image_data_uri(render_page_image(page))
+        if resource_mode:
+            image = render_page_image(page)
+            if not image.isNull():
+                assets_dir.mkdir(parents=True, exist_ok=True)
+                preview_name = "page-preview.png"
+                image.save(str(assets_dir / preview_name), "PNG")
+                copied.add(preview_name)
+                uri = urllib.parse.quote(f"{assets_dir.name}/{preview_name}", safe="/")
+            else:
+                uri = ""
+        else:
+            uri = _image_data_uri(render_page_image(page))
         content += (
             "\n\n## 页面预览\n\n"
             "![包含绘图层和浮动图片的页面](" + uri + ")\n\n"
             "*此页含手绘或浮动图片，附整页预览图。*\n"
         )
-    Path(path).write_text(content, encoding="utf-8")
+        if resource_mode:
+            for item in PageRenderer(page)._items:
+                if str(item.get("type") or "") == "file":
+                    asset_uri(str(item.get("asset") or ""))
+                elif str(item.get("type") or "") != "text":
+                    asset_uri(str(item.get("name") or ""))
+    target.write_text(content, encoding="utf-8")
 
 
 # ---------------------------------------------------------------------- PDF
@@ -397,13 +436,13 @@ def export_pdf(page: dict, path: str | Path) -> None:
     doc.print_(writer)
 
 
-def export_page(page: dict, path: str | Path) -> str:
+def export_page(page: dict, path: str | Path, resource_mode: bool = False) -> str:
     suffix = Path(path).suffix.lower()
     if suffix in (".htm", ".html"):
         export_html(page, path)
         return "HTML"
     if suffix in (".md", ".markdown"):
-        export_markdown(page, path)
+        export_markdown(page, path, resource_mode=resource_mode)
         return "Markdown"
     if suffix == ".pdf":
         export_pdf(page, path)

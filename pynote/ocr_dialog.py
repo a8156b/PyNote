@@ -92,3 +92,86 @@ class OcrReviewDialog(QDialog):
 
     def reviewed_entries(self) -> list[dict]:
         return self.entries
+
+
+class OcrOptionsDialog(QDialog):
+    def __init__(
+        self,
+        parent: QWidget | None,
+        languages: list[tuple[str, str]],
+        language_tag: str = "",
+        rotation: int = 0,
+        layout: str = "paragraph",
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("OCR 选项")
+        self.setModal(True)
+        self.setMinimumWidth(520)
+        self.setWindowFlag(Qt.WindowContextHelpButtonHint, False)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(20, 18, 20, 16)
+        outer.setSpacing(10)
+        title = QLabel("OCR 识别选项", self)
+        title.setObjectName("DialogTitle")
+        outer.addWidget(title)
+        hint = QLabel("语言来自 Windows 已安装的 OCR 语言包；旋转和版面选项会应用于本次识别的所有页面。", self)
+        hint.setObjectName("DialogHint")
+        hint.setWordWrap(True)
+        outer.addWidget(hint)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("语言", self))
+        self.language_combo = QComboBox(self)
+        for tag, name in languages:
+            self.language_combo.addItem(name, tag)
+        position = self.language_combo.findData(language_tag)
+        if position < 0:
+            position = next(
+                (index for index, (tag, _name) in enumerate(languages) if "zh" in tag.lower()), 0
+            )
+        self.language_combo.setCurrentIndex(position)
+        row.addWidget(self.language_combo, 1)
+        outer.addLayout(row)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("旋转", self))
+        self.rotation_combo = QComboBox(self)
+        for label, value in (
+            ("不旋转", 0),
+            ("顺时针 90°", 90),
+            ("旋转 180°", 180),
+            ("顺时针 270°", 270),
+        ):
+            self.rotation_combo.addItem(label, value)
+        position = self.rotation_combo.findData(int(rotation))
+        self.rotation_combo.setCurrentIndex(position if position >= 0 else 0)
+        row.addWidget(self.rotation_combo)
+        row.addSpacing(14)
+        row.addWidget(QLabel("版面", self))
+        self.layout_combo = QComboBox(self)
+        for label, value in (
+            ("段落阅读（推荐）", "paragraph"),
+            ("保留原始换行", "lines"),
+            ("多栏阅读（实验）", "columns"),
+            ("表格转 Markdown（实验）", "table"),
+        ):
+            self.layout_combo.addItem(label, value)
+        position = self.layout_combo.findData(layout)
+        self.layout_combo.setCurrentIndex(position if position >= 0 else 0)
+        row.addWidget(self.layout_combo, 1)
+        outer.addLayout(row)
+        actions = QHBoxLayout()
+        actions.addStretch(1)
+        cancel = QPushButton("取消", self)
+        start = QPushButton("开始识别", self)
+        start.setObjectName("DialogPrimary")
+        actions.addWidget(cancel)
+        actions.addWidget(start)
+        outer.addLayout(actions)
+        cancel.clicked.connect(self.reject)
+        start.clicked.connect(self.accept)
+
+    def value(self) -> dict:
+        return {
+            "language": str(self.language_combo.currentData() or ""),
+            "rotation": int(self.rotation_combo.currentData() or 0),
+            "layout": str(self.layout_combo.currentData() or "paragraph"),
+        }

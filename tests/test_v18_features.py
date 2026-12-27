@@ -6,8 +6,12 @@ from pathlib import Path
 
 from PySide6.QtWidgets import QApplication
 
-from pynote.ocr_dialog import OcrReviewDialog
+from pynote import asset_codec, ocr
+from pynote.config import ASSET_DIR
+from pynote.ocr_dialog import OcrOptionsDialog, OcrReviewDialog
 from pynote.store import Store
+from pynote.template_io import export_template_package, import_template_package
+from pynote.template_preview import template_preview_html
 from pynote.template_manager import TemplateManagerDialog
 
 
@@ -73,6 +77,75 @@ class V18FeatureTests(unittest.TestCase):
         )
         self.assertFalse(dialog.append_button.isEnabled())
         dialog.close()
+
+    def test_template_package_round_trip_copies_assets(self) -> None:
+        from PySide6.QtGui import QColor, QImage
+
+        image_name = f"template-{self.template_id}.png"
+        image = QImage(8, 6, QImage.Format_RGB32)
+        image.fill(QColor("#c0392b"))
+        self.assertTrue(asset_codec.save_image(image_name, image))
+        self.store.update_template(
+            self.template_id,
+            html=f'<p>模板正文</p><img src="asset:{image_name}" />',
+            category="学习",
+        )
+        target = self.root / "templates.zip"
+        self.assertEqual(export_template_package(self.store, [self.template_id], target), 1)
+        (ASSET_DIR / image_name).unlink(missing_ok=True)
+        self.store.delete_template(self.template_id)
+        self.assertEqual(import_template_package(self.store, target), 1)
+        imported = next(
+            item for item in self.store.list_templates() if item["name"] == "自定义模板"
+        )
+        self.assertEqual(imported["category"], "学习")
+        self.assertIn("模板正文", imported["html"])
+        self.assertTrue((ASSET_DIR / image_name).is_file())
+
+    def test_ocr_options_and_layout_modes(self) -> None:
+        dialog = OcrOptionsDialog(None, [("zh-Hans-CN", "中文")], "zh-Hans-CN", 90, "columns")
+        self.assertEqual(
+            dialog.value(), {"language": "zh-Hans-CN", "rotation": 90, "layout": "columns"}
+        )
+        dialog.close()
+
+        class FakeRect:
+            def __init__(self, x: int, y: int, width: int = 30, height: int = 20) -> None:
+                self.x, self.y, self.width, self.height = x, y, width, height
+
+        class FakeWord:
+            def __init__(self, text: str, x: int, y: int) -> None:
+                self.text = text
+                self.bounding_rect = FakeRect(x, y)
+
+        class FakeLine:
+            def __init__(self, words: list[FakeWord]) -> None:
+                self.words = words
+                self.text = " ".join(word.text for word in words)
+
+        table_lines = [
+            FakeLine([FakeWord("列A", 10, 10), FakeWord("列B", 300, 10)]),
+            FakeLine([FakeWord("1", 10, 50), FakeWord("2", 300, 50)]),
+        ]
+        table = ocr._layout_lines(table_lines, "table")
+        self.assertIn("| 列A | 列B |", table)
+        columns_lines = [
+            FakeLine([FakeWord("左一", 10, 10)]),
+            FakeLine([FakeWord("左二", 10, 50)]),
+            FakeLine([FakeWord("右一", 320, 10)]),
+            FakeLine([FakeWord("右二", 320, 50)]),
+        ]
+        columns = ocr._layout_lines(columns_lines, "columns")
+        self.assertEqual(columns, "左一\n左二\n\n右一\n右二")
+
+    def test_canvas_template_preview_renders_image(self) -> None:
+        self.store.update_template(
+            self.template_id,
+            ink='{"v":2,"width":600,"height":120,"strokes":[{"points":[[10,10],[80,80]],"color":"#c0392b","width":3,"mode":"pen","shape":"free"}]}',
+        )
+        template = self.store.get_template(self.template_id)
+        preview = template_preview_html(template)
+        self.assertIn("data:image/png;base64,", preview)
 
 
 if __name__ == "__main__":

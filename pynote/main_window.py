@@ -343,6 +343,7 @@ class MainWindow(QMainWindow):
                 enabled_when=lambda: bool(self.store.password),
             ),
             Command("app.about", "关于 PyNote", self.show_about, icon="info"),
+            Command("app.command_palette", "命令面板…", self.open_command_palette, "Ctrl+Shift+P", "search"),
             Command("app.quit", "退出", self.close),
             Command("editor.link", "插入链接", self.editor.insert_link, "Ctrl+K", "link", has_page),
             Command("todo.insert", "插入待办", self.editor.insert_checklist, "Ctrl+Shift+T", "checklist", has_page),
@@ -1193,7 +1194,7 @@ class MainWindow(QMainWindow):
             if target.exists():
                 target = Path(directory) / f"{name}-{page_id}{suffix}"
             try:
-                export_page(page, target)
+                export_page(page, target, resource_mode=kind == "md")
                 exported += 1
             except Exception as error:  # noqa: BLE001
                 errors.append(f"{name}: {error}")
@@ -1229,8 +1230,24 @@ class MainWindow(QMainWindow):
                 path += ".docx"
             else:
                 path += ".html"
+        resource_mode = False
+        if Path(path).suffix.lower() in (".md", ".markdown"):
+            saved_mode = str(self.settings.value("markdown_resource_mode", "resource") or "resource")
+            default_index = 0 if saved_mode != "inline" else 1
+            choice, accepted = QInputDialog.getItem(
+                self,
+                "Markdown 导出方式",
+                "图片处理方式：",
+                ["资源目录模式（推荐，生成 _assets 文件夹）", "内嵌 data URI（单文件）"],
+                default_index,
+                False,
+            )
+            if not accepted:
+                return
+            resource_mode = choice.startswith("资源目录")
+            self.settings.setValue("markdown_resource_mode", "resource" if resource_mode else "inline")
         try:
-            kind = export_page(page, path)
+            kind = export_page(page, path, resource_mode=resource_mode)
             self.statusBar().showMessage(f"已导出 {kind}：{path}", 5000)
         except Exception as error:  # noqa: BLE001
             QMessageBox.critical(self, "导出失败", f"无法导出页面：\n{error}")
@@ -1315,32 +1332,38 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "部分文件导入失败", "\n".join(errors[:10]))
         self.statusBar().showMessage(f"已批量导入 {imported_count} 个文件", 5000)
 
-    def _ocr_choose_language(self) -> str | None:
+    def _ocr_options(self) -> dict | None:
         from . import ocr
 
         languages = ocr.available_languages()
         if not languages:
             raise ocr.OcrUnavailable("没有安装可用的 Windows OCR 语言包")
-        saved = str(self.settings.value("ocr_language", "") or "")
-        labels = [name for _tag, name in languages]
-        current = next((index for index, (tag, _name) in enumerate(languages) if tag == saved), 0)
-        if not saved:
-            current = next(
-                (index for index, (tag, _name) in enumerate(languages) if "zh" in tag.lower()), 0
-            )
-        if len(languages) == 1:
-            return languages[0][0]
-        label, accepted = QInputDialog.getItem(
-            self, "OCR 语言", "选择识别语言：", labels, current, False
+        from .ocr_dialog import OcrOptionsDialog
+
+        try:
+            rotation = int(self.settings.value("ocr_rotation", 0) or 0)
+        except (TypeError, ValueError):
+            rotation = 0
+        dialog = OcrOptionsDialog(
+            self,
+            languages,
+            str(self.settings.value("ocr_language", "") or ""),
+            rotation,
+            str(self.settings.value("ocr_layout", "paragraph") or "paragraph"),
         )
-        if not accepted:
+        if dialog.exec() != QDialog.Accepted:
             return None
-        index = max(0, labels.index(label))
-        tag = languages[index][0]
-        self.settings.setValue("ocr_language", tag)
-        return tag
+        values = dialog.value()
+        if not values["language"]:
+            values["language"] = languages[0][0]
+        self.settings.setValue("ocr_language", values["language"])
+        self.settings.setValue("ocr_rotation", values["rotation"])
+        self.settings.setValue("ocr_layout", values["layout"])
+        return values
 
     def _ocr_create_pages(self, path: Path, section_id: int, entries: list[dict]) -> list[int]:
+        from . import ocr
+
         is_pdf = path.suffix.lower() == ".pdf"
         pdf_asset = ""
         if is_pdf:
@@ -1357,7 +1380,9 @@ class MainWindow(QMainWindow):
             text = str(entry.get("review_text") or "").strip()
             width = 520
             height = max(1, round(width * image.height() / max(1, image.width())))
-            html = text_to_html(text or "（未识别到文字）")
+            html = ocr.text_to_page_html(
+                text or "（未识别到文字）", str(entry.get("layout") or "paragraph")
+            )
             html += f'<p><img src="asset:{preview_name}" width="{width}" height="{height}" /></p>'
             page_id = self.store.create_page(
                 section_id,
@@ -1388,6 +1413,8 @@ class MainWindow(QMainWindow):
         return page_ids
 
     def _ocr_append_to_current(self, entries: list[dict]) -> bool:
+        from . import ocr
+
         if self.active_page_id is None or self.editor.current_page is None:
             return False
         self._flush_save()
@@ -1403,7 +1430,7 @@ class MainWindow(QMainWindow):
                 cursor.insertBlock()
             elif cursor.block().text().strip():
                 cursor.insertBlock()
-            cursor.insertHtml(text_to_html(text))
+            cursor.insertHtml(ocr.text_to_page_html(text, str(entry.get("layout") or "paragraph")))
         cursor.endEditBlock()
         self.editor.editor.setTextCursor(cursor)
         self.editor.editor.setFocus()
@@ -1428,12 +1455,15 @@ class MainWindow(QMainWindow):
         from . import ocr
 
         try:
-            language = self._ocr_choose_language()
+            options = self._ocr_options()
         except Exception as error:  # noqa: BLE001
             show_message(self, "OCR 不可用", str(error))
             return
-        if language is None:
+        if options is None:
             return
+        language = options["language"]
+        rotation = int(options["rotation"])
+        layout = options["layout"]
         QApplication.setOverrideCursor(Qt.WaitCursor)
         progress: QProgressDialog | None = None
         try:
@@ -1453,19 +1483,26 @@ class MainWindow(QMainWindow):
                     QApplication.processEvents()
                     return not progress.wasCanceled()
 
-                pages = ocr.recognize_pdf(source, update_progress, language)
+                pages = ocr.recognize_pdf(source, update_progress, language, rotation, layout)
                 progress.close()
                 progress = None
                 entries = [
-                    {"title": f"{source.stem} · 第 {number} 页", "text": text, "image": image}
+                    {
+                        "title": f"{source.stem} · 第 {number} 页",
+                        "text": text,
+                        "image": image,
+                        "layout": layout,
+                    }
                     for number, image, text in pages
                 ]
             else:
                 image = QImage(str(source))
                 if image.isNull():
                     raise ValueError("无法读取图片")
-                text = ocr.recognize_qimage(image, language)
-                entries = [{"title": f"{source.stem} · OCR", "text": text, "image": image}]
+                text = ocr.recognize_qimage(image, language, rotation, layout)
+                entries = [
+                    {"title": f"{source.stem} · OCR", "text": text, "image": image, "layout": layout}
+                ]
         except Exception as error:  # noqa: BLE001
             if progress is not None:
                 progress.close()
@@ -1751,6 +1788,7 @@ class MainWindow(QMainWindow):
         add("data.maintenance")
         add("data.set_password")
         add("data.remove_password")
+        add("app.command_palette")
         add("app.about")
         menu.addSeparator()
         add("app.quit")
@@ -1967,6 +2005,12 @@ class MainWindow(QMainWindow):
             来源：{escape_html(DATA_DIR_SOURCE)}</p>
             <p style="color:#888">用 Python + PySide6 写成。</p>""",
         )
+
+    def open_command_palette(self) -> None:
+        from .command_palette import CommandPalette
+
+        dialog = CommandPalette(self, self.commands)
+        dialog.exec()
 
     # ------------------------------------------------------------------ 状态
     def _restore_state(self) -> None:

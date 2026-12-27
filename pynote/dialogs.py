@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .utils import escape_html
+from .template_preview import template_preview_html
 
 
 class _BaseDialog(QDialog):
@@ -376,12 +376,7 @@ class TemplateDialog(_BaseDialog):
             self.preview.clear()
             return
         template = self.templates[row]
-        description = template.get("description") or ""
-        self.preview.setHtml(
-            f"<p style='color:#8c857d;font-size:12px;'>{escape_html(template.get('category') or '未分类')}"
-            f" · {escape_html(description)}</p>"
-            + (template.get("html") or "")
-        )
+        self.preview.setHtml(template_preview_html(template))
 
     def value(self) -> int | None:
         item = self.list.currentItem()

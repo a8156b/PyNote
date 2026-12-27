@@ -15,7 +15,7 @@ from pynote import asset_codec
 from pynote.config import ASSET_DIR
 from pynote.docx_io import export_docx, import_docx
 from pynote.document_import import import_document, import_html, import_markdown
-from pynote.exporter import export_pdf
+from pynote.exporter import export_markdown, export_pdf
 from pynote.document_import import import_pdf
 from pynote.share_export import export_share_zip
 
@@ -129,6 +129,23 @@ class ImportExportTests(unittest.TestCase):
         self.assertIn("index.html", names)
         self.assertIn("pages/page-001.html", names)
         self.assertIn(f"assets/{self.image_name}", names)
+
+    def test_markdown_resource_mode_creates_relative_assets(self) -> None:
+        target = self.root / "resource.md"
+        page = {
+            "id": 1,
+            "title": "资源导出",
+            "html": f'<p>正文</p><p><img src="asset:{self.image_name}" /></p>',
+            "text": "正文",
+            "created_at": "2026-01-01 10:00:00",
+            "ink": "{}",
+            "objects": "{}",
+        }
+        export_markdown(page, target, resource_mode=True)
+        content = target.read_text(encoding="utf-8")
+        self.assertNotIn("data:image", content)
+        self.assertIn("resource_assets", content)
+        self.assertTrue((self.root / "resource_assets" / self.image_name).is_file())
 
 
 if __name__ == "__main__":

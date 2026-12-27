@@ -185,11 +185,12 @@ def build_launcher(payload: Path) -> Path:
 
 
 def write_release_readme() -> None:
-    text = """PyNote 1.9.1 使用方式
+    text = """PyNote 2.0.0 使用方式
 ================
 
-这一版修复：锁定格式刷后在页面间切换会丢失格式。
-现在双击锁定后可以跨页面连续套用，按 Esc 或再次点击取消。
+这一版完成 1.9 并收束 2.0 本地阶段：Markdown 资源目录导出、
+模板包导入导出与画布预览、OCR 旋转/换行/多栏/表格版面、
+以及 Ctrl+Shift+P 命令面板。
 
 方式一（推荐日常使用）：便携版
   解压 PyNote-Portable.zip，双击 PyNote\\PyNote.exe。
